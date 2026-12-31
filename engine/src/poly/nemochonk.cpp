@@ -1689,8 +1689,8 @@ void Nemochonk::layer_head(Layer& L, int il, int n) {
     static const bool dec_graphs_on =
         env::env_flag_default("STRATA_NEMO_DEC_GRAPHS", false, env::BoolParse::OneFirst);
     const bool use_dec_graph =
-        dec_graphs_on && opt_.graphs && !opt_.dump && !split_ && n == 1 && !snap_bits_ && !ro_verify_ &&
-        bound_ == 0 && !prof && !basinkv_on() && B.mixer == Mixer::kGdp && !dec_g_failed_;
+        dec_graphs_on && opt_.graphs && !opt_.dump && !split_ && n == 1 && !in_halves_ && !snap_bits_ &&
+        !ro_verify_ && bound_ == 0 && !prof && !basinkv_on() && B.mixer == Mixer::kGdp && !dec_g_failed_;
     if (use_dec_graph) {
         if (dec_g_scratch_ != scratch_ || dec_g_state_ != state_) destroy_decode_graphs();
         if (dec_g_.size() < blocks_.size()) dec_g_.assign(blocks_.size(), nullptr);

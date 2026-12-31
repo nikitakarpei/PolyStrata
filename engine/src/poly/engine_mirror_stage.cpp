@@ -2200,7 +2200,7 @@ void Engine::start_async_ranker() {
                 auto& rec = p->work_done_recent[slot];
                 rec.resize(p->work_recent_in.size());
                 for (size_t i = 0; i < rec.size(); ++i) rec[i] = p->work_recent_in[i] * keep;
-                const SwapRankThresholds thr = resolve_swap_rank_thresholds(kSwapMin, keep, work_direct_bulk);
+                const SwapRankThresholds thr = resolve_swap_rank_thresholds(swap_min(), keep, work_direct_bulk);
                 auto& out = p->work_result[slot];
                 out.clear();
                 if (n_free <= 0 || n_trade <= 0) return;
@@ -2391,7 +2391,7 @@ void Engine::rank_swaps_fast(const std::vector<float>& recent, const std::vector
     };
     const float eff_draft_boost = effective_draft_cache_boost();
     const bool direct_bulk_swap_active = direct_bulk_swap_enabled() && !bulk_pin_empty();
-    const SwapRankThresholds thr = resolve_swap_rank_thresholds(kSwapMin, keep, direct_bulk_swap_active);
+    const SwapRankThresholds thr = resolve_swap_rank_thresholds(swap_min(), keep, direct_bulk_swap_active);
     for (int il = 0; il < (int) layers_.size(); ++il) {
         const Layer& L = layers_[(size_t) il];
         if (L.trade < 0 || L.trade >= n_trade_) continue;

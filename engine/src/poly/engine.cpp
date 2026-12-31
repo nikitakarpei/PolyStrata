@@ -13759,7 +13759,10 @@ void Engine::init_warm_swaps() {
 }
 #endif
 
-int Engine::swap_half() const { return warm_half_ > 0 ? warm_half_ : kSwapHalf; }
+int Engine::swap_half() const {
+    if (swap_half_asked() > 0) return swap_half_asked();
+    return warm_half_ > 0 ? warm_half_ : kSwapHalf;
+}
 
 // The cache follows what is written.  Called at the start of an eval, where nothing queued reads the cache, with
 // the number of tokens the eval writes (0 for a prompt batch).  The experts whose upload has arrived get their
@@ -14191,7 +14194,7 @@ void Engine::follow(int written) {
     } else {
         // Legacy synchronous ranker (STRATA_POLY_ASYNC_SWAP=0 rollback path).
         pairs.clear();
-        const SwapRankThresholds thr = resolve_swap_rank_thresholds(kSwapMin, keep, direct_bulk_swap_active);
+        const SwapRankThresholds thr = resolve_swap_rank_thresholds(swap_min(), keep, direct_bulk_swap_active);
         const size_t most = (size_t) n_free;
         in_.assign((size_t) n_trade_ * most, Pick{});
         out_.assign((size_t) n_trade_ * most, Pick{});

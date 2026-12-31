@@ -5,6 +5,7 @@
 
 #include "strata/artifact/gguf_reader.hpp"
 
+#include <cstdlib>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -47,6 +48,24 @@ constexpr size_t kTail = 256;
 // cached one's slot when it was used twice lately and more than twice as much as that one.  Counts this small are
 // noisy, and an upload gets in the way of the work: a slot goes to an expert that will clearly be used more.
 constexpr float kSwapMin = 2.f;
+/// STRATA_POLY_SWAP_MIN: the recent uses an expert needs to trade its way into the cache.
+inline float swap_min() noexcept {
+    static const float v = []() {
+        const char* s = std::getenv("STRATA_POLY_SWAP_MIN");
+        const float f = s ? std::strtof(s, nullptr) : 0.f;
+        return f > 0.f ? f : kSwapMin;
+    }();
+    return v;
+}
+/// STRATA_POLY_SWAP_HALF: the written tokens after which a use counts half, for models with no setting of their own.
+inline int swap_half_asked() noexcept {
+    static const int v = []() {
+        const char* s = std::getenv("STRATA_POLY_SWAP_HALF");
+        const int n = s ? std::atoi(s) : 0;
+        return n >= 1 && n <= 65536 ? n : 0;
+    }();
+    return v;
+}
 constexpr int kSwapHalf = 128;
 constexpr int kSwapTrades = 64;   // trades follow() asks a token at most, whatever Options::expert_swaps
 constexpr int kFarTrades = 4;   // card_far_: trades a window asks (Engine::follow())

@@ -32,6 +32,8 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <exception>
+#include <functional>
 #include <vector>
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
 #include <cuda_runtime.h>
@@ -128,6 +130,18 @@ constexpr int kHc = 3;
 inline void flush_gpu_queue(void* stream) noexcept {
     static const bool on = env::env_flag_default("STRATA_NEMO_FLUSH", false, env::BoolParse::OneFirst);
     if (on) (void) cudaStreamQuery((cudaStream_t) stream);
+}
+
+/// STRATA_NEMO_ROUTE_LOG=FILE: the experts of each written token, for replaying cache rules: int32 layer, then its ids.
+inline void nemo_log_routes(int il, const int32_t* ids, int n) noexcept {
+    static std::FILE* const f = []() -> std::FILE* {
+        const char* p = std::getenv("STRATA_NEMO_ROUTE_LOG");
+        return p && *p ? std::fopen(p, "wb") : nullptr;
+    }();
+    if (!f) return;
+    const int32_t layer = il;
+    (void) std::fwrite(&layer, sizeof layer, 1, f);
+    (void) std::fwrite(ids, sizeof ids[0], (size_t) n, f);
 }
 
 /// Matrices of these types read the float activation directly: a Q8_1-only activation helper's output must be
@@ -2393,8 +2407,10 @@ void Nemochonk::moe_ffn(const Block& B, int il, int n) {
         static const bool dec_stats = env::env_flag_default("STRATA_NEMO_DECODE_STATS", false);
         if (dec_stats)
             std::fprintf(stderr, "nemo decode il=%d gpu=%d cpu=%d\n", il, nc, (int) dec_cpu_.size());
+        nemo_log_routes(il, dec_ids_.data(), n_used_);
         const double g0 = pmode ? nemo_now_ms() : 0.0;
-        if (nc > 0) {
+        const auto launch_cached = [&]() {
+            if (nc == 0) return;
             kernels::MmvqSlots up{}, down{};
 #if !defined(STRATA_USE_HIP)
             static const bool lanes_on = env::env_flag_default("STRATA_NEMO_LANES", false, env::BoolParse::OneFirst);
@@ -2423,19 +2439,33 @@ void Nemochonk::moe_ffn(const Block& B, int il, int n) {
                 for (int j = 0; j < nc; ++j)
                     kernels::native_mmvq((int) L.d_type, down.w[j], down.x[j], down.y[j], n_ff_expert_, latent_, 1,
                                          st_);
-        }
+        };
+        const bool cpu_any = !dec_cpu_.empty();
+        // STRATA_NEMO_CPU_FIRST: one of the workers queues the cached experts while the others start on the CPU's.
+        static const bool cpu_first_on = env::env_flag_default("STRATA_NEMO_CPU_FIRST", false, env::BoolParse::OneFirst);
+        const bool cpu_first = cpu_first_on && cpu_any && nc > 0 && !ps;
+        if (!cpu_first) launch_cached();
         if (pmode) {
             if (ps) nemo_profile_sync(cs(st_));
             nemo_prof_add(21, nemo_now_ms() - g0);
         }
         const double c0 = pmode ? nemo_now_ms() : 0.0;
-        const bool cpu_any = !dec_cpu_.empty();
         if (cpu_any) {
             // Flush WDDM user-mode command buffer so mixer + shared + cached GPU experts run concurrently with CPU.
-            flush_gpu_queue(st_);
+            if (!cpu_first) flush_gpu_queue(st_);
+            std::exception_ptr launch_failed;   // `meanwhile` must not throw
+            const std::function<void()> meanwhile = [&]() {
+                try {
+                    launch_cached();
+                    flush_gpu_queue(st_);
+                } catch (...) {
+                    launch_failed = std::current_exception();
+                }
+            };
             strata::poly::cpu_experts(*workers_, dec_cpu_.data(), (int) dec_cpu_.size(), 1, (int) L.gu_type,
                                       (int) L.u_type, (int) L.d_type, latent_, n_ff_expert_, h_dec_lat_, 16.0f, false,
-                                      h_dec_cpu_, nullptr, nullptr, nullptr, 0.f, 0.f, true);
+                                      h_dec_cpu_, cpu_first ? &meanwhile : nullptr, nullptr, nullptr, 0.f, 0.f, true);
+            if (launch_failed) std::rethrow_exception(launch_failed);
             ck(cudaMemcpyAsync(lat_cpu_dev_, h_dec_cpu_, (size_t) latent_ * sizeof(float), cudaMemcpyHostToDevice,
                                cs(st_)), "latent out");
         }

@@ -645,6 +645,11 @@ bool cpu_nemo_sparse_down_enabled() noexcept {
 void cpu_nemo_dot_x4(int type, int n, float* out4, const void* w_base, size_t row_bytes,
                      const void* act, const ActSparseMask* mask) noexcept {
 #ifdef STRATA_POLY_HAVE_CPU_NEMO_X4
+#ifdef STRATA_POLY_HAVE_CPU_IQ8_AVX512VNNI
+    // STRATA_POLY_CPU_NEMO_AVX512=0 goes back to the AVX2 / AVX-VNNI kernels; the results are the same bits.
+    static const bool avx512 = env::env_flag_default("STRATA_POLY_CPU_NEMO_AVX512", true) && cpu_iq8_has_avx512vnni();
+    if (avx512 && detail::cpu_nemo_dot_x4_avx512(type, n, out4, w_base, row_bytes, act, mask)) return;
+#endif
 #ifdef STRATA_POLY_HAVE_CPU_IQ8_VNNI
     if (Q::isa_ok(Q::Isa::AvxVnni)) {
         detail::cpu_nemo_dot_x4_avxvnni(type, n, out4, w_base, row_bytes, act, mask);

@@ -208,13 +208,13 @@ private:
     int bell_route_ = 0;                       ///< STRATA_NEMO_ROUTE1: 1 the picks and the ring in one launch, 2 BF16 routers
     std::vector<uint16_t*> d_bell_gate_;       ///< by layer: its router as BF16, when that loses nothing
     // STRATA_NEMO_BELL_TIME=1: where a queued token's time goes, by the card's clock.
-    static constexpr int kBellMarks = 15;
+    static constexpr int kBellMarks = 20;
     void bell_mark(int il, int point);
     void bell_times();
     unsigned long long* h_bell_t_ = nullptr;   ///< pinned: layers * kBellMarks
     unsigned long long bell_t_end_ = 0;
     double bell_ms_[12] = {};
-    double bell_fine_[19] = {};
+    double bell_fine_[35] = {};
     double bell_cpu_start_ = 0.0;
     int bell_t_tokens_ = 0;
     int latent_dim() const { return latent_; }

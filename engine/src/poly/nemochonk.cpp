@@ -1843,7 +1843,15 @@ void Nemochonk::bell_times() {
             bell_ms_[kEnd] += (double) (long long) (t[0] - last) * 1e-6;
         }
         last = t[6];
+        if (B.mixer == Mixer::kGdp) {   // proj, conv and norm, the recurrence, out: apart for layers with experts
+            const int to = B.ffn == Ffn::kMoe ? 19 : 23;
+            bell_fine_[to] += ms(B.ffn == Ffn::kMoe ? 1 : 0, 11);
+            bell_fine_[to + 1] += ms(11, 12);
+            bell_fine_[to + 2] += ms(12, 13);
+            bell_fine_[to + 3] += ms(13, 2);
+        }
         if (B.ffn != Ffn::kMoe) {
+            bell_fine_[27] += ms(2, 6);
             bell_ms_[kPlain] += ms(0, 6);
             continue;
         }
@@ -1862,6 +1870,13 @@ void Nemochonk::bell_times() {
         }
         bell_ms_[B.mixer == Mixer::kGdp ? kGdp : kAttn] += ms(1, 2);
         bell_ms_[kShared] += ms(2, 3);
+        bell_fine_[28] += ms(2, 15);
+        bell_fine_[29] += ms(15, 16);
+        bell_fine_[30] += ms(16, 17);
+        bell_fine_[31] += ms(17, 3);
+        bell_fine_[32] += ms(3, 18);
+        bell_fine_[33] += ms(18, 19);
+        bell_fine_[34] += ms(19, 4);
         bell_ms_[kExperts] += ms(3, 4);
         bell_ms_[kTake] += ms(4, 5);
         bell_ms_[kEnd] += ms(5, 6);
@@ -1885,6 +1900,12 @@ void Nemochonk::bell_times() {
                  bell_fine_[5] / n, bell_fine_[6] / n, bell_fine_[7] / n, bell_fine_[8] / n, bell_fine_[9] / n,
                  bell_fine_[10] / n, bell_fine_[11] / n, bell_fine_[12] / n, bell_fine_[13] / n, bell_fine_[14] / n,
                  bell_fine_[15] / n, bell_fine_[16] / n, bell_fine_[17] / n, bell_fine_[18] / n);
+    const double* f = bell_fine_;
+    std::fprintf(stderr,
+                 "nemo bell more: mixer: proj %.3f conv %.3f state %.3f out %.3f | plain: proj %.3f conv %.3f state %.3f "
+                 "out %.3f rest %.3f | shared: norm %.3f up %.3f act %.3f down %.3f | experts: up %.3f act %.3f down %.3f\n",
+                 f[19] / n, f[20] / n, f[21] / n, f[22] / n, f[23] / n, f[24] / n, f[25] / n, f[26] / n, f[27] / n,
+                 f[28] / n, f[29] / n, f[30] / n, f[31] / n, f[32] / n, f[33] / n, f[34] / n);
     std::memset(bell_fine_, 0, sizeof(bell_fine_));
     std::memset(bell_ms_, 0, sizeof(bell_ms_));
     bell_t_tokens_ = 0;
@@ -2027,19 +2048,25 @@ void Nemochonk::bell_tail(int il) {
         bell_mark(il, 6);
         return;
     }
+    bell_mark(il, 15);
     lin(L.sh_up, xn_, h_, 1, xq_);
+    bell_mark(il, 16);
     if (float_matrix(L.sh_down.type)) {
         nemochonk::sqrelu_clamp(h_, h_, n_ff_shexp_, 16.0f, st_);
+        bell_mark(il, 17);
         lin(L.sh_down, h_, fo_, 1);
     } else {
         nemochonk::sqrelu_q8_1(h_, xq_hid_, n_ff_shexp_, 16.0f, st_);
+        bell_mark(il, 17);
         lin(L.sh_down, h_, fo_, 1, xq_hid_);
     }
     bell_mark(il, 3);
     const void* const* table = d_bell_slots_ + (size_t) il * (size_t) n_expert_;
     const kernels::MmvqIds up{table, d_bell_ids_, 0, xq_lat_, 0, n_used_, dec_hid_, (size_t) n_ff_expert_};
     kernels::native_mmvq_ids((int) L.gu_type, up, n_used_, latent_, n_ff_expert_, st_);
+    bell_mark(il, 18);
     nemochonk::sqrelu_q8_1(dec_hid_, dec_hid_q8_, n_used_ * n_ff_expert_, 16.0f, st_);
+    bell_mark(il, 19);
     const kernels::MmvqIds down{table, d_bell_ids_, L.gu2(), dec_hid_q8_, kernels::native_q8_1_bytes(n_ff_expert_), 1,
                                 dec_out_, (size_t) latent_};
     kernels::native_mmvq_ids((int) L.d_type, down, n_used_, n_ff_expert_, latent_, st_);
@@ -2395,6 +2422,7 @@ void Nemochonk::gdp_layer(Block& B, int il, int n) {
     const bool ps = nprof().mode == 1;
     double t0 = ps ? nemo_now_ms() : 0.0;
     auto mark = [&](int slot) {
+        if (bell_open_ && slot < 8) bell_mark(il, slot + 6);
         if (!ps) return;
         nemo_profile_sync(cs(st_));
         const double t1 = nemo_now_ms();

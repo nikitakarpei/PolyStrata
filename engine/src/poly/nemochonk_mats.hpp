@@ -27,13 +27,7 @@ bool mats_type(int type);
 /// The bits of iq_mmvq() for the quantized types.  A matrix of few long rows goes first: last, its rows end the launch alone.
 void mats(const MatsJob* jobs, int n, int rows, bool staged, void* stream);
 
-/// mats() with less work a weight, for inputs of 768, 3072 and 4096 values; rows[j], a multiple of 4: job j's rows a
-/// warp.  zeros: for an x that is mostly 0, to the same bits.  false: not these jobs, nothing is launched.
-bool lean(const MatsJob* jobs, int n, const int* rows, bool zeros, void* stream);
-
-/// Readies tabled(): its tables are made and waited for.  false: the card has too little shared memory for it.
-bool tabled_ready();
-/// mats() with signed codebooks in shared memory, a block of `warps` (16 or 32) warps a processor; the quantized inputs
-/// have 768, 1536, 3072 or 4096 values.  The same bits.  false: not these jobs, nothing is launched.
-bool tabled(const MatsJob* jobs, int n, int warps, void* stream);
+/// mats() with less work a weight, for inputs of 768 and 3072 values; rows[j], a multiple of 4: job j's rows a warp.
+/// The same bits.  false: not these jobs, nothing is launched.
+bool lean(const MatsJob* jobs, int n, const int* rows, void* stream);
 }  // namespace strata::poly::nemochonk

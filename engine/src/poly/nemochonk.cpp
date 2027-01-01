@@ -170,8 +170,9 @@ const int mats_on = env::env_int_atoi_clamped("STRATA_NEMO_MATS", 0, 0, 3);
 const int ends_on = env::env_int_atoi_clamped("STRATA_NEMO_ENDS", 0, 0, 7);
 // STRATA_NEMO_READ, for prompt calls: 1 a mixer's conv, recurrence and norm by gdp_read(), its input matrices by mats_read()
 // 2 in int8, 4 in 16 bits; 8 the experts by experts_read(); 16 the router, as BF16
-// (STRATA_NEMO_ROUTE1 2), and the latents by mats_read().  STRATA_NEMO_READ_SLICE: its tiles a slice, 0 its own choice.
-const int read_on = env::env_int_atoi_clamped("STRATA_NEMO_READ", 0, 0, 31);
+// (STRATA_NEMO_ROUTE1 2), and the latents by mats_read(); 32 all other
+// matrices of a prompt, by read_lin().  STRATA_NEMO_READ_SLICE: its tiles a slice, 0 its own choice.
+const int read_on = env::env_int_atoi_clamped("STRATA_NEMO_READ", 0, 0, 63);
 const int read_slice = env::env_int_atoi_clamped("STRATA_NEMO_READ_SLICE", 0, 0, 64);
 // STRATA_NEMO_ROUTER_BF16: the routers are loaded as BF16 where that loses nothing, half the bytes.
 const bool router_half = env::env_flag_default("STRATA_NEMO_ROUTER_BF16", false);
@@ -2280,6 +2281,16 @@ void Nemochonk::bell_token() {
 }
 #endif
 
+void Nemochonk::read_lin(const Dev& w, const float* x, float* y, int n, const void* xq) {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    const nemochonk::ReadMat m{(int) w.type, w.p, w.n_out, y};
+    if ((read_on & 32) && n >= 64 && w.scale == 1.0f &&   // the place of a mixer's conv is free but while one runs
+        nemochonk::mats_read(&m, 1, w.n_in, x, n, false, gdp_conv_, (size_t) n * (size_t) gdp_channels_ * sizeof(float), read_slice, st_))
+        return;
+#endif
+    lin(w, x, y, n, xq);
+}
+
 bool Nemochonk::router_bf16() const {
 #if defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL)
     return false;
@@ -2535,7 +2546,7 @@ void Nemochonk::dense_ffn(const Block& B, int il, int n) {
     (void) il;
     const bool prof = nprof().mode == 1;
     double t0 = prof ? nemo_now_ms() : 0.0;
-    lin(B.ffn_up, xn_, h_, n, xq_);
+    read_lin(B.ffn_up, xn_, h_, n, xq_);
     if (n == 1) {
         if (float_matrix(B.ffn_down.type)) {
             nemochonk::sqrelu_clamp(h_, h_, n_ff_, 16.0f, st_);
@@ -2546,7 +2557,7 @@ void Nemochonk::dense_ffn(const Block& B, int il, int n) {
         }
     } else {
         nemochonk::sqrelu_clamp(h_, h_, n * n_ff_, 16.0f, st_);
-        lin(B.ffn_down, h_, fo_, n);
+        read_lin(B.ffn_down, h_, fo_, n);
     }
     if (prof) {
         nemo_profile_sync(cs(st_));
@@ -2682,7 +2693,7 @@ void Nemochonk::gdp_layer(Block& B, int il, int n) {
     } else {
         if (!by_slices)
             nemochonk::gdp_gate_norm(gdp_o_, gdp_gate_, fp(B.ssm_norm), gdp_out_, n, (int) h, (int) v, rms_eps_, st_);
-        lin(B.wo, gdp_out_, ao_, n);
+        read_lin(B.wo, gdp_out_, ao_, n);
     }
     mark(8);
 #endif
@@ -2848,7 +2859,7 @@ void Nemochonk::attn_layer(Block& B, int il, int n, int64_t pos) {
                                         B.v_scales + at * 8, B.idx_keys + at * 128, idx_q_, idx_w_};
         nemochonk::attn1_inputs(in, n_embd_, idx_norm_eps_, h_, st_);
     } else if (!attn_batched) {
-        lin(B.wq_a, xn_, q_, n, xq_);
+        read_lin(B.wq_a, xn_, q_, n, xq_);
         lin_pair(B.wk_a, B.wv_a, xn_, k_, v_, n, xq_);
         if (kv_q8_) {
             store_q8(k_, B.k_codes, B.k_scales, kv_dim, pos, n, st_);
@@ -2859,7 +2870,7 @@ void Nemochonk::attn_layer(Block& B, int il, int n, int64_t pos) {
         }
 
         // Indexer keys (LayerNorm with bias) for all rows; queries/weights only for sparse rows [dense, n).
-        lin(B.idx_k, xn_, h_, n, xq_);
+        read_lin(B.idx_k, xn_, h_, n, xq_);
         layer_norm(h_, fp(B.idx_k_norm), fp(B.idx_k_norm_b), idx_k_, idx_dim_, n, idx_norm_eps_, st_);
         store_f16(idx_k_, B.idx_keys, idx_dim_, pos, n, st_);
         if (need_idx) {
@@ -2938,7 +2949,7 @@ void Nemochonk::attn_layer(Block& B, int il, int n, int64_t pos) {
                       kv_q8_ ? B.k_codes : nullptr, kv_q8_ ? B.k_scales : nullptr,
                       kv_q8_ ? B.v_codes : nullptr, kv_q8_ ? B.v_scales : nullptr);
     mark(11);
-    lin(B.wo_a, att_, ao_, n);
+    read_lin(B.wo_a, att_, ao_, n);
     mark(12);
 #endif
 }
@@ -3137,9 +3148,9 @@ void Nemochonk::moe_ffn(const Block& B, int il, int n) {
     }
     // Shared expert: ungated squared-ReLU, reads the post-mixer normed input (xn_).
     const double sh0 = pmode ? nemo_now_ms() : 0.0;
-    lin(L.sh_up, xn_, h_, n, xq_);
+    read_lin(L.sh_up, xn_, h_, n, xq_);
     nemochonk::sqrelu_clamp(h_, h_, n * n_ff_shexp_, 16.0f, st_);
-    lin(L.sh_down, h_, fo_, n);
+    read_lin(L.sh_down, h_, fo_, n);
     if (pmode) {
         if (ps) nemo_profile_sync(cs(st_));
         nemo_prof_add(14, nemo_now_ms() - sh0);
@@ -3335,7 +3346,7 @@ void Nemochonk::moe_ffn(const Block& B, int il, int n) {
         }
         const double o0 = pmode ? nemo_now_ms() : 0.0;
         rms_norm(latent_out_, fp(B.routed_norm), latent_out_, latent_, n, rms_eps_, st_);
-        lin(B.latent_up, latent_out_, h_, n);
+        read_lin(B.latent_up, latent_out_, h_, n);
         axpy(h_, 1.0f, fo_, n * n_embd_, true, st_);
         if (pmode) {
             if (ps) nemo_profile_sync(cs(st_));
@@ -3865,7 +3876,7 @@ void Nemochonk::moe_ffn(const Block& B, int il, int n) {
         }
         const double o0 = pmode ? nemo_now_ms() : 0.0;
         rms_norm(latent_out_, fp(B.routed_norm), latent_out_, latent_, n, rms_eps_, st_);
-        lin(B.latent_up, latent_out_, h_, n);
+        read_lin(B.latent_up, latent_out_, h_, n);
         axpy(h_, 1.0f, fo_, n * n_embd_, true, st_);
         if (pmode) {
             if (ps) nemo_profile_sync(cs(st_));

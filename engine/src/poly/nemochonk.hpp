@@ -178,6 +178,7 @@ private:
     };
 
     void gdp_layer(Block& B, int il, int n);
+    void read_lin(const Dev& w, const float* x, float* y, int n, const void* xq = nullptr);   ///< lin(), a prompt's rows by mats_read()
     void attn_layer(Block& B, int il, int n, int64_t pos);
     void attn_basinkv(Block& B, int il, int n, int64_t pos);
     void attn_basinkv_exact(int basin_layer, int64_t pos, int n, const float* q, float* out);

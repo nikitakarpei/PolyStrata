@@ -247,20 +247,20 @@ void order() {
     std::printf("order: %.1f MB of IQ3_S, reads alone: in today's order %.1f us, end to end %.1f us, at 912 GB/s %.1f us\n", mb, a, b, mb / .912);
 }
 // mats_read() for a mixer's input matrices: some rows against mats(), and the time by tiles a slice.
-void reads(const char* name, int k, int v, int q, int g, int rows) {
+void reads(const char* name, int n_in, const std::vector<int>& types, const std::vector<int>& outs, int rows) {
     rng.seed(11);
-    const int n_in = 3072, types[6] = {30, 30, k, v, q, g}, outs[6] = {24, 72, 9216, 4608, 3072, 1536};
+    const int n = (int) types.size();
     std::normal_distribution<float> d(0.f, 1.f);
     std::vector<float> x((size_t) rows * n_in);
     for (auto& f : x) f = d(rng);
     const float* dx = dev(x);
     std::vector<ReadMat> m;
-    for (int i = 0; i < 6; ++i) m.push_back({types[i], weights(types[i], n_in, outs[i]), outs[i], dev(std::vector<float>((size_t) rows * outs[i]))});
+    for (int i = 0; i < n; ++i) m.push_back({types[i], weights(types[i], n_in, outs[i]), outs[i], dev(std::vector<float>((size_t) rows * outs[i]))});
     std::vector<uint8_t> room((size_t) rows * 16896 * 4);
     void* work = dev(room);
     for (const bool fp16 : {false, true}) {
-        std::printf("reads %-9s %4d rows %s:", name, rows, fp16 ? "fp16" : "int8");
-        if (!mats_read(m.data(), 6, n_in, dx, rows, fp16, work, room.size(), 0, nullptr)) { std::puts(" did nothing FAIL"), ++bad; continue; }
+        std::printf("reads %-9s %4d in %4d rows %s:", name, n_in, rows, fp16 ? "fp16" : "int8");
+        if (!mats_read(m.data(), n, n_in, dx, rows, fp16, work, room.size(), 0, nullptr)) { std::puts(" did nothing FAIL"), ++bad; continue; }
         double most = 0;
         for (const int r : {0, 777 % rows, rows - 1}) {
             std::vector<block_q8_1> xq(n_in / 32);
@@ -274,7 +274,7 @@ void reads(const char* name, int k, int v, int q, int g, int rows) {
                 xq[b].ds.x = __float2half(s), xq[b].ds.y = __float2half(s * sum);
             }
             const block_q8_1* dq = dev(xq);
-            for (int i = 0; i < 6; ++i) {
+            for (int i = 0; i < n; ++i) {
                 float* y = dev(std::vector<float>(outs[i]));
                 MatsJob j{types[i], n_in, outs[i], 1};
                 j.w = m[i].w, j.x = types[i] == 30 ? (const void*) (dx + (size_t) r * n_in) : (const void*) dq, j.x_every = 1, j.y = y, j.y_stride = outs[i];
@@ -291,11 +291,57 @@ void reads(const char* name, int k, int v, int q, int g, int rows) {
         bad += fail;
         std::printf(" apart %.4f%s | ms by slice", most, fail ? " FAIL" : "");
         for (const int s : {0, 32, 24, 16, 12, 8, 4})
-            std::printf(" %d: %.2f", s, timed_few([&] { mats_read(m.data(), 6, n_in, dx, rows, fp16, work, room.size(), s, nullptr); }) / 1e3);
+            std::printf(" %d: %.2f", s, timed_few([&] { mats_read(m.data(), n, n_in, dx, rows, fp16, work, room.size(), s, nullptr); }) / 1e3);
         std::printf("\n"), std::fflush(stdout);
     }
     for (auto& a : m) cudaFree((void*) a.w), cudaFree(a.y);
     cudaFree((void*) dx), cudaFree(work);
+}
+void reads(const char* name, int k, int v, int q, int g, int rows) {
+    reads(name, 3072, {30, 30, k, v, q, g}, {24, 72, 9216, 4608, 3072, 1536}, rows);
+}
+// mats_read() for one Q8_0 matrix: some rows against sums in double.
+void reads8(int n_in, int n_out, int rows) {
+    rng.seed(11);
+    std::normal_distribution<float> d(0.f, 1.f);
+    std::vector<float> x((size_t) rows * n_in);
+    for (auto& f : x) f = d(rng);
+    std::vector<uint8_t> w((size_t) n_in / 32 * 34 * n_out);
+    for (size_t b = 0; b < w.size() / 34; ++b) {
+        const __half scale = __float2half(0.001f * (1 + rng() % 16));
+        std::memcpy(&w[b * 34], &scale, 2);
+        for (int i = 0; i < 32; ++i) w[b * 34 + 2 + i] = (uint8_t) (int8_t) ((int) (rng() % 255) - 127);
+    }
+    const float* dx = dev(x);
+    const uint8_t* dw = dev(w);
+    std::vector<uint8_t> room((size_t) rows * 16896 * 4);
+    void* work = dev(room);
+    const ReadMat m{8, dw, n_out, dev(std::vector<float>((size_t) rows * n_out))};
+    const bool took = mats_read(&m, 1, n_in, dx, rows, false, work, room.size(), 0, nullptr);
+    const auto got = host(m.y, (size_t) rows * n_out);
+    double most = 0;
+    for (const int r : {0, 777 % rows, rows - 1}) {
+        double e = 0, t = 0;
+        for (int o = 0; o < n_out; ++o) {
+            double want = 0;
+            for (int b = 0; b < n_in / 32; ++b) {
+                const uint8_t* at = &w[((size_t) o * (n_in / 32) + b) * 34];
+                __half scale;
+                std::memcpy(&scale, at, 2);
+                double part = 0;
+                for (int i = 0; i < 32; ++i) part += (double) (int8_t) at[2 + i] * x[(size_t) r * n_in + b * 32 + i];
+                want += part * __half2float(scale);
+            }
+            const double g = got[(size_t) r * n_out + o];
+            e += (g - want) * (g - want), t += want * want;
+        }
+        most = std::max(most, std::sqrt(e / t));
+    }
+    const bool fine = took && most < 0.01;
+    bad += !fine;
+    std::printf("reads Q8_0 %5d to %5d, %4d rows: apart %.5f | %.2f ms%s\n", n_in, n_out, rows, most,
+                timed_few([&] { mats_read(&m, 1, n_in, dx, rows, false, work, room.size(), 0, nullptr); }) / 1e3, fine ? "" : " FAIL");
+    cudaFree((void*) dx), cudaFree((void*) dw), cudaFree(work), cudaFree(m.y);
 }
 // The router and the latents of a layer with experts, against sums in double: how far apart, and the picks that change.
 void router() {
@@ -359,6 +405,10 @@ int main(int argc, char** argv) {
         router();
         for (const int rows : {2048, 1024, 300}) reads("mixer 37", 21, 21, 21, 21, rows);
         reads("mixer 4", 22, 18, 18, 16, 2048), reads("mixer 18", 21, 21, 23, 21, 2048);
+        for (const int t : {12, 18, 21, 22, 23}) reads(("mix out " + std::to_string(t)).c_str(), 1536, {t}, {3072}, 2048);
+        for (const int t : {12, 18, 21, 22, 23}) reads(("up " + std::to_string(t)).c_str(), 3072, {t}, {4096}, 2048);
+        for (const int t : {16, 17, 21, 23}) reads(("down " + std::to_string(t)).c_str(), 4096, {t}, {3072}, 2048);
+        for (const int rows : {2048, 100}) reads8(768, 3072, rows), reads8(4096, 3072, rows), reads8(3072, 12288, rows), reads8(12288, 3072, rows);
         return std::puts(bad ? "FAILED" : "PASSED"), bad != 0;
     }
     std::puts("lean: us by rows a warp: the experts'/the shared one's");

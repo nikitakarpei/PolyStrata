@@ -16,6 +16,7 @@
 #include "nemochonk_experts_read.hpp"
 #include "nemochonk_iq_codec.cuh"
 
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <stdexcept>
@@ -564,12 +565,14 @@ __device__ __forceinline__ uint32_t round4(const float (&v)[4], float inv) {
     return qw;
 }
 // the 32 values are in 8 lanes that follow one another, any sign
+// A scale as i8_quantize_q8() keeps it: in 16 bits
+__device__ __forceinline__ float held(float scale) { return __half2float(__float2half(scale)); }
 __device__ __forceinline__ float quant32(const float (&v)[4], uint32_t& qw) {
     float am = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
     #pragma unroll
     for (int o = 4; o > 0; o >>= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
     qw = round4(v, am > 0.f ? 127.0f / am : 0.f);
-    return am > 0.f ? am * (1.0f / 127.0f) : 0.f;
+    return held(am / 127.0f);
 }
 // the 32 values are in the 8 lanes that have the same tig, none is negative
 __device__ __forceinline__ float quant32_pos(const float (&v)[4], uint32_t& qw) {
@@ -584,7 +587,7 @@ __device__ __forceinline__ float quant32_pos(const float (&v)[4], uint32_t& qw) 
         for (int i = 0; i < 4; ++i) f[i] = __float_as_uint(__fadd_rn(__fmul_rn(v[i], inv), 12582912.0f));
         qw = __byte_perm(__byte_perm(f[0], f[1], 0x0040u), __byte_perm(f[2], f[3], 0x0040u), 0x5410u);
     } else qw = round4(v, am > 0.f ? 127.0f / am : 0.f);
-    return am * (1.0f / 127.0f);
+    return held(am / 127.0f);
 }
 
 struct Task { int e, s0, cnt, pad; };

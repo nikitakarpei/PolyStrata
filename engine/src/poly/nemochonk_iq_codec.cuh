@@ -387,7 +387,7 @@ __device__ __forceinline__ void iq_quant32_warp(const float (&v)[4], int lane, u
     float am = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
     #pragma unroll
     for (int o = 4; o > 0; o >>= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
-    const float d = am > 0.f ? am * (1.0f / 127.0f) : 0.f;
+    const float d = __half2float(__float2half(am / 127.0f));   // in 16 bits, as the other kernels here have it
     const float inv = am > 0.f ? 127.0f / am : 0.f;
     int s = 0;
     uint32_t qw = 0;

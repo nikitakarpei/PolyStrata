@@ -13,6 +13,7 @@
 #include "nemochonk_attn1.hpp"
 #include "nemochonk_mats.hpp"
 #include "nemochonk_ends.hpp"
+#include "nemochonk_gdp_read.hpp"
 #include "nemochonk_kernels.hpp"
 #include "qwen4_kernels.hpp"
 #include "qwen4_lm_head_sm120.hpp"
@@ -166,6 +167,8 @@ const int mats_on = env::env_int_atoi_clamped("STRATA_NEMO_MATS", 0, 0, 3);
 // 4 the experts' up, 8 a mixer's matrices, 16 the experts' down, whose x is mostly 0; by tabled(): 32 a mixer's input
 // matrices, 64 the experts' up, 128 their down, 256 a mixer's output matrix.
 const int ends_on = env::env_int_atoi_clamped("STRATA_NEMO_ENDS", 0, 0, 511);
+// STRATA_NEMO_READ: 1 a mixer's conv, recurrence and norm by gdp_read() for prompt calls of 16 rows or more.
+const int read_on = env::env_int_atoi_clamped("STRATA_NEMO_READ", 0, 0, 1);
 constexpr int kEndsTabled = 32 | 64 | 128 | 256;
 const int tab_warps = env::env_int_atoi_clamped("STRATA_NEMO_TAB_WARPS", 16, 16, 32) >= 32 ? 32 : 16;
 // lean()'s rows a warp: the experts' up, the shared one's, their down, the shared one's, a mixer's, its BF16 ones
@@ -2589,6 +2592,13 @@ void Nemochonk::gdp_layer(Block& B, int il, int n) {
     // write: one row of a window takes the general path.
     const bool decode_fast = n == 1 && !snap_bits_;
     const bool ro_this = ro_verify_ && B.ro_idx >= 0 && ro_buf_ && n >= 2 && n <= ro_max_rows_;
+    const bool by_slices =
+        (read_on & 1) && n >= 16 && !snap_bits_ && !ro_this &&
+        nemochonk::gdp_read({gdp_q_, gdp_k_, gdp_v_, gdp_gate_, gdp_alpha_, gdp_beta_, B.conv_state,
+                             B.conv_state + 3 * q_channels, B.conv_state + 3 * (q_channels + k_channels), conv_w,
+                             conv_w + 4 * q_channels, conv_w + 4 * (q_channels + k_channels), fp(B.ssm_dt), fp(B.ssm_a),
+                             fp(B.ssm_norm), B.gdp_state, gdp_out_, n, (int) h, (int) d, (int) v, rms_eps_},
+                            st_);
     if (ro_this) {
         float* dst = ro_buf_ + (size_t) B.ro_idx * ro_layer_floats_;
         const size_t mr = (size_t) ro_max_rows_;
@@ -2621,6 +2631,8 @@ void Nemochonk::gdp_layer(Block& B, int il, int n) {
             st_);
         nemochonk::l2_norm_qk_decode(qc, kc, (int) h, (int) (r * h), (int) d, 1e-6f, 1.0f / sqrtf((float) d), 1.0f,
                                      st_);
+    } else if (by_slices) {
+        // all of it below, in one launch
     } else if (!snap_bits_) {
         nemochonk::gdp_conv3_silu_rows(
             gdp_q_, gdp_k_, gdp_v_, B.conv_state, B.conv_state + 3 * q_channels,
@@ -2643,6 +2655,7 @@ void Nemochonk::gdp_layer(Block& B, int il, int n) {
         nemochonk::l2_norm_rows(kc, n * (int) (r * h), (int) d, 1e-6f, 1.0f, st_);
     }
     mark(6);
+    if (!by_slices)
     nemochonk::gdp_recurrence(qc, kc, vc, gdp_alpha_, gdp_beta_, fp(B.ssm_dt), fp(B.ssm_a), B.gdp_state,
                               gdp_o_, n, (int) h, (int) d, (int) v, (int) r, 1e-6f, st_,
                               snap_bits_ ? snap_at_ + (B.gdp_state - state_) : nullptr, snap_stride_, snap_bits_,
@@ -2654,7 +2667,8 @@ void Nemochonk::gdp_layer(Block& B, int il, int n) {
         const DecodeMat out{&B.wo, ao_};
         if (!((ends_on & 256) && decode_mats(&out, 1, gdp_out_, xq_hid_, st_, 256, true))) lin(B.wo, gdp_out_, ao_, 1, xq_hid_);
     } else {
-        nemochonk::gdp_gate_norm(gdp_o_, gdp_gate_, fp(B.ssm_norm), gdp_out_, n, (int) h, (int) v, rms_eps_, st_);
+        if (!by_slices)
+            nemochonk::gdp_gate_norm(gdp_o_, gdp_gate_, fp(B.ssm_norm), gdp_out_, n, (int) h, (int) v, rms_eps_, st_);
         lin(B.wo, gdp_out_, ao_, n);
     }
     mark(8);

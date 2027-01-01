@@ -310,6 +310,11 @@ private:
     float *h_win_w_ = nullptr, *d_win_w_ = nullptr;
     std::vector<int32_t> win_ids_, win_cid_, win_crow_;
     std::vector<float> win_w_;
+    // STRATA_NEMO_WIN_SEND: the missing experts that several rows share run on the card, the CPU has the others.
+    int win_send_ = 0;
+    void* win_send_mem_ = nullptr;     ///< win_send_ slots of gqa_slot_stride_ bytes
+    float* win_send_out_ = nullptr;
+    std::vector<int> win_miss_, win_sent_;   ///< an expert's missing routes, the experts sent
 
     // Prompt MoE: VRAM-resident experts run through gemm_iq_i8_grouped in chunks while the CPU runs the rest.
     int gqa_route_chunk_ = 512;

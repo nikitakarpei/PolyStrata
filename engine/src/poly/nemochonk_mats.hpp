@@ -28,6 +28,6 @@ bool mats_type(int type);
 void mats(const MatsJob* jobs, int n, int rows, bool staged, void* stream);
 
 /// mats() with less work a weight, for inputs of 768, 3072 and 4096 values; rows[j], a multiple of 4: job j's rows a
-/// warp.  false: not these jobs, nothing is launched.
-bool lean(const MatsJob* jobs, int n, const int* rows, void* stream);
+/// warp.  zeros: for an x that is mostly 0, to the same bits.  false: not these jobs, nothing is launched.
+bool lean(const MatsJob* jobs, int n, const int* rows, bool zeros, void* stream);
 }  // namespace strata::poly::nemochonk

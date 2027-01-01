@@ -83,7 +83,14 @@ __device__ __forceinline__ void mats_bf16(const uint16_t* w, const float* x, flo
 struct Held {
     int u[8];
     float d8;
+    uint32_t some;   // bit j: u[j] is not 0
 };
+
+// ZEROS: where x is 0 a codebook entry does not matter, so those lanes all read entry 0 and share one line of the cache.
+template <bool ZEROS> __device__ __forceinline__ uint32_t entry(uint32_t at, uint32_t some, int j, uint32_t wide) {
+    if constexpr (ZEROS) return (some >> j) & wide ? at : 0u;
+    else return at;
+}
 
 // g with the bytes negated whose bit of the nibble is set.  No byte of g is 0, so nothing carries.
 __device__ __forceinline__ int signed4(uint32_t g, uint32_t nibble) {
@@ -95,14 +102,15 @@ __device__ __forceinline__ uint32_t ksigns(uint32_t v) { return v ^ ((__popc(v) 
 
 template <int TY> inline constexpr bool kLean = TY == 16 || TY == 17 || TY == 18 || TY == 21 || TY == 22;
 
-template <int TY> __device__ __forceinline__ typename Split<TY>::W lean_load(const uint8_t* row, int kbx, int iqs) {
+template <int TY, bool ZEROS>
+__device__ __forceinline__ typename Split<TY>::W lean_load(const uint8_t* row, int kbx, int iqs, uint32_t some) {
     typename Split<TY>::W r;
     if constexpr (TY == 16) {
         const auto* b = (const block_iq2_xxs*) row + kbx;
         const uint32_t q = (uint32_t) get_int_b2(b->qs, iqs), aux = (uint32_t) get_int_b2(b->qs, iqs + 1);
 #pragma unroll
         for (int k = 0; k < 4; ++k) {
-            const uint2 g = ((const uint2*) iq2xxs_grid)[(q >> (8 * k)) & 255u];
+            const uint2 g = ((const uint2*) iq2xxs_grid)[entry<ZEROS>((q >> (8 * k)) & 255u, some, 2 * k, 3u)];
             const uint32_t s = ksigns((aux >> (7 * k)) & 255u);
             r.g[2 * k] = signed4(g.x, s & 15u), r.g[2 * k + 1] = signed4(g.y, s >> 4);
         }
@@ -115,7 +123,7 @@ template <int TY> __device__ __forceinline__ typename Split<TY>::W lean_load(con
 #pragma unroll
         for (int k = 0; k < 4; ++k) {
             const uint32_t v = (q[k / 2] >> (16 * (k % 2))) & 0xffffu, s = ksigns(v >> 9);
-            const uint2 g = ((const uint2*) iq2xs_grid)[v & 511u];
+            const uint2 g = ((const uint2*) iq2xs_grid)[entry<ZEROS>(v & 511u, some, 2 * k, 3u)];
             r.g[2 * k] = signed4(g.x, s & 15u), r.g[2 * k + 1] = signed4(g.y, s >> 4);
         }
         r.dw = __half2float(b->d);
@@ -126,7 +134,8 @@ template <int TY> __device__ __forceinline__ typename Split<TY>::W lean_load(con
         r.ls0 = sc & 15u, r.ls1 = sc >> 4;
 #pragma unroll
         for (int k = 0; k < 4; ++k) {
-            const uint2 g = ((const uint2*) iq2s_grid)[((q >> (8 * k)) & 255u) | ((qh << (8 - 2 * k)) & 0x300u)];
+            const uint32_t at = ((q >> (8 * k)) & 255u) | ((qh << (8 - 2 * k)) & 0x300u);
+            const uint2 g = ((const uint2*) iq2s_grid)[entry<ZEROS>(at, some, 2 * k, 3u)];
             r.g[2 * k] = signed4(g.x, (s >> (8 * k)) & 15u), r.g[2 * k + 1] = signed4(g.y, (s >> (8 * k + 4)) & 15u);
         }
         r.dw = __half2float(b->d);
@@ -137,8 +146,8 @@ template <int TY> __device__ __forceinline__ typename Split<TY>::W lean_load(con
 #pragma unroll
         for (int k = 0; k < 4; ++k) {
             const uint32_t v = q[k / 2] >> (16 * (k % 2)), s = ksigns((aux >> (7 * k)) & 255u);
-            r.g[2 * k] = signed4(iq3xxs_grid[v & 255u], s & 15u);
-            r.g[2 * k + 1] = signed4(iq3xxs_grid[(v >> 8) & 255u], s >> 4);
+            r.g[2 * k] = signed4(iq3xxs_grid[entry<ZEROS>(v & 255u, some, 2 * k, 1u)], s & 15u);
+            r.g[2 * k + 1] = signed4(iq3xxs_grid[entry<ZEROS>((v >> 8) & 255u, some, 2 * k + 1, 1u)], s >> 4);
         }
         r.ls = aux >> 28, r.dw = __half2float(b->d);
     } else {
@@ -148,20 +157,21 @@ template <int TY> __device__ __forceinline__ typename Split<TY>::W lean_load(con
 #pragma unroll
         for (int k = 0; k < 4; ++k) {
             const uint32_t v = q[k / 2] >> (16 * (k % 2));
-            r.g[2 * k] = signed4(iq3s_grid[(v & 255u) | ((qh << (8 - 2 * k)) & 0x100u)], (s >> (8 * k)) & 15u);
-            r.g[2 * k + 1] = signed4(iq3s_grid[((v >> 8) & 255u) | ((qh << (7 - 2 * k)) & 0x100u)], (s >> (8 * k + 4)) & 15u);
+            const uint32_t a = (v & 255u) | ((qh << (8 - 2 * k)) & 0x100u), b1 = ((v >> 8) & 255u) | ((qh << (7 - 2 * k)) & 0x100u);
+            r.g[2 * k] = signed4(iq3s_grid[entry<ZEROS>(a, some, 2 * k, 1u)], (s >> (8 * k)) & 15u);
+            r.g[2 * k + 1] = signed4(iq3s_grid[entry<ZEROS>(b1, some, 2 * k + 1, 1u)], (s >> (8 * k + 4)) & 15u);
         }
         r.ls = 1 + 2 * ((b->scales[iqs / 4] >> ((iqs << 1) & 0x04)) & 0x0F), r.dw = __half2float(b->d);
     }
     return r;
 }
 
-template <int TY>
+template <int TY, bool ZEROS>
 __device__ __forceinline__ float lean_call(const uint8_t* row, const block_q8_1* x, int k, const Held& h) {
     using F = Fmt<TY>;
     const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
     if constexpr (kLean<TY>) {
-        return Split<TY>::apply_u(lean_load<TY>(row, kbx, iqs), h.u, h.d8);
+        return Split<TY>::apply_u(lean_load<TY, ZEROS>(row, kbx, iqs, h.some), h.u, h.d8);
     } else return F::dot(row, x + kbx * (F::qk / 32), kbx, iqs);
 }
 
@@ -177,7 +187,7 @@ __device__ __forceinline__ float sum4(const float (&a)[4], int lane) {
     return s;
 }
 
-template <int TY, int H, bool SHORT>
+template <int TY, int H, bool SHORT, bool ZEROS>
 __device__ __forceinline__ void lean_rows(const uint8_t* w, const block_q8_1* x, float* y, int n_in, int n_out, int row0,
                                           int rows) {
     const int lane = (int) threadIdx.x & 31;
@@ -189,6 +199,11 @@ __device__ __forceinline__ void lean_rows(const uint8_t* w, const block_q8_1* x,
             const block_q8_1& b = x[SHORT ? (lane + 32 * i) % 24 : lane + 32 * i];
 #pragma unroll
             for (int j = 0; j < 8; ++j) h[i].u[j] = get_int_b4(b.qs, j);
+            h[i].some = 0;
+            if constexpr (ZEROS) {
+#pragma unroll
+                for (int j = 0; j < 8; ++j) h[i].some |= (h[i].u[j] != 0) << j;
+            }
             h[i].d8 = __low2float(b.ds);
         }
     }
@@ -199,7 +214,7 @@ __device__ __forceinline__ void lean_rows(const uint8_t* w, const block_q8_1* x,
             for (int i = 0; i < H; ++i) {
                 const int f = lane + 32 * i, r = f / 24;
                 if (r0 + r >= n_out) continue;
-                const float v = lean_call<TY>(w + (size_t) (r0 + r) * rb, x, f - r * 24, h[i]);
+                const float v = lean_call<TY, ZEROS>(w + (size_t) (r0 + r) * rb, x, f - r * 24, h[i]);
 #pragma unroll
                 for (int k = 0; k < 4; ++k) a[k] += k == r ? v : 0.0f;
             }
@@ -208,7 +223,7 @@ __device__ __forceinline__ void lean_rows(const uint8_t* w, const block_q8_1* x,
             for (int r = 0; r < 4; ++r)
                 if (r0 + r < n_out)
 #pragma unroll
-                    for (int i = 0; i < H; ++i) a[r] += lean_call<TY>(w + (size_t) (r0 + r) * rb, x, lane + 32 * i, h[i]);
+                    for (int i = 0; i < H; ++i) a[r] += lean_call<TY, ZEROS>(w + (size_t) (r0 + r) * rb, x, lane + 32 * i, h[i]);
         }
         const float s = sum4(a, lane);
         const int r = (lane >> 4) | ((lane >> 2) & 2);
@@ -216,6 +231,7 @@ __device__ __forceinline__ void lean_rows(const uint8_t* w, const block_q8_1* x,
     }
 }
 
+template <bool ZEROS>
 __global__ void __launch_bounds__(128) lean_kernel(Mats m) {
     int j = 0;
     while ((int) blockIdx.x >= m.first[j + 1]) ++j;
@@ -229,9 +245,9 @@ __global__ void __launch_bounds__(128) lean_kernel(Mats m) {
     const int rows = m.rows[j], row0 = ((at - e * m.per[j]) * 4 + ((int) threadIdx.x >> 5)) * rows;
     switch (J.type) {
 #define STRATA_LEAN(T) case T: \
-            if (J.n_in == 768) lean_rows<T, 3, true>(w, x, y, J.n_in, J.n_out, row0, rows); \
-            else if (J.n_in == 3072) lean_rows<T, 3, false>(w, x, y, J.n_in, J.n_out, row0, rows); \
-            else lean_rows<T, 4, false>(w, x, y, J.n_in, J.n_out, row0, rows); \
+            if (J.n_in == 768) lean_rows<T, 3, true, ZEROS>(w, x, y, J.n_in, J.n_out, row0, rows); \
+            else if (J.n_in == 3072) lean_rows<T, 3, false, ZEROS>(w, x, y, J.n_in, J.n_out, row0, rows); \
+            else lean_rows<T, 4, false, ZEROS>(w, x, y, J.n_in, J.n_out, row0, rows); \
             break;
         STRATA_LEAN(16) STRATA_LEAN(17) STRATA_LEAN(18) STRATA_LEAN(21) STRATA_LEAN(22) STRATA_LEAN(23)
         STRATA_LEAN(29)
@@ -266,7 +282,7 @@ __global__ void __launch_bounds__(128) mats_kernel(Mats m, int rows) {
 
 bool mats_type(int t) { return t == 12 || t == 16 || t == 17 || t == 18 || t == 21 || t == 22 || t == 23 || t == 29 || t == 30; }
 
-bool lean(const MatsJob* jobs, int n, const int* rows, void* stream) {
+bool lean(const MatsJob* jobs, int n, const int* rows, bool zeros, void* stream) {
     if (n < 1 || n > kMatsJobs) return false;
     Mats m{};
     m.n = n;
@@ -280,7 +296,8 @@ bool lean(const MatsJob* jobs, int n, const int* rows, void* stream) {
         m.per[j] = (J.n_out + 4 * rows[j] - 1) / (4 * rows[j]);
         m.first[j + 1] = m.first[j] + m.per[j] * J.count;
     }
-    lean_kernel<<<(unsigned) m.first[n], 128, 0, (cudaStream_t) stream>>>(m);
+    if (zeros) lean_kernel<true><<<(unsigned) m.first[n], 128, 0, (cudaStream_t) stream>>>(m);
+    else lean_kernel<false><<<(unsigned) m.first[n], 128, 0, (cudaStream_t) stream>>>(m);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) throw std::runtime_error(std::string("nemochonk lean: ") + cudaGetErrorString(e));
     return true;

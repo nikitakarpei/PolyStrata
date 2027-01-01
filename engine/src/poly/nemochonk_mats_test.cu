@@ -92,16 +92,21 @@ uint8_t* weights(int t, int n_in, int n_out, size_t lead = 0) {
     }
     return dev(h);
 }
-const void* column(int n, bool floats) {
+// mostly0: as behind the squared ReLU, 86 of 100 values are 0, and one block of 32 all 0
+const void* column(int n, bool floats, bool mostly0) {
     std::normal_distribution<float> d(0.f, 1.f);
     std::vector<float> x(n);
     for (auto& v : x) v = d(rng);
+    if (mostly0) {
+        for (auto& v : x) v = v > 1.08f ? v * v : 0.f;
+        std::fill_n(x.begin() + 64, 32, 0.f);
+    }
     if (floats) return dev(x);
     std::vector<block_q8_1> q(n / 32);
     for (int b = 0; b < n / 32; ++b) {
         float m = 0;
         for (int i = 0; i < 32; ++i) m = std::max(m, std::fabs(x[b * 32 + i]));
-        const float s = m / 127;
+        const float s = m > 0 ? m / 127 : 1.f;
         int sum = 0;
         for (int i = 0; i < 32; ++i) sum += q[b].qs[i] = (int8_t) std::lround(x[b * 32 + i] / s);
         q[b].ds.x = __float2half(s), q[b].ds.y = __float2half(s * sum);
@@ -109,11 +114,11 @@ const void* column(int n, bool floats) {
     return dev(q);
 }
 struct Case { int type, n_in, n_out, count; };
-std::vector<MatsJob> jobs(const std::vector<Case>& cs) {
+std::vector<MatsJob> jobs(const std::vector<Case>& cs, bool mostly0 = false) {
     std::vector<MatsJob> r;
     for (const auto& c : cs) {
         MatsJob j{c.type, c.n_in, c.n_out, c.count};
-        j.x = column(c.n_in, c.type == 30), j.x_every = c.count;
+        j.x = column(c.n_in, c.type == 30, mostly0), j.x_every = c.count;
         j.y = dev(std::vector<float>((size_t) c.n_out * c.count, -7.f)), j.y_stride = c.n_out;
         if (c.count == 1) j.w = weights(c.type, c.n_in, c.n_out);
         else {
@@ -175,8 +180,9 @@ void run(const char* name, const std::vector<Case>& cs) {
     std::printf("\n");
 }
 // The quantized matrices of `a` and then `b` rows a warp, by the first and the other quantized jobs; BF16 ones of `f`.
-void run_lean(const char* name, const std::vector<Case>& cs, std::vector<std::array<int, 3>> ways) {
-    auto js = jobs(cs);
+void run_lean(const char* name, const std::vector<Case>& cs, std::vector<std::array<int, 3>> ways, bool mostly0 = false, bool zeros = false) {
+    rng.seed(11);
+    auto js = jobs(cs, mostly0);
     std::vector<std::vector<float>> want;
     for (const auto& j : js) one(j), want.push_back(host(j.y, (size_t) j.n_out * j.count));
     float today = 1e9f;
@@ -192,7 +198,7 @@ void run_lean(const char* name, const std::vector<Case>& cs, std::vector<std::ar
                 std::vector<float> keep(j.n_out, -7.f);
                 cudaMemcpy(j.y + 4 * j.y_stride, keep.data(), keep.size() * 4, cudaMemcpyHostToDevice);
             }
-        const auto go = [&] { return lean(js.data(), (int) js.size(), rows, nullptr); };
+        const auto go = [&] { return lean(js.data(), (int) js.size(), rows, zeros, nullptr); };
         size_t diff = !go();
         for (size_t i = 0; i < js.size(); ++i) {
             const auto got = host(js[i].y, want[i].size());
@@ -217,6 +223,14 @@ int main() {
     }
     run_lean("lean ups 19", {{18, 768, 4096, 10}, {23, 3072, 4096, 1}}, up), run_lean("lean ups 29", {{22, 768, 4096, 10}, {21, 3072, 4096, 1}}, up);
     run_lean("lean downs 19", {{22, 4096, 768, 10}, {23, 4096, 3072, 1}}, down), run_lean("lean downs 33", {{16, 4096, 768, 10}, {21, 4096, 3072, 1}}, down);
+    for (const bool zeros : {false, true}) {   // x as it is behind the squared ReLU
+        const auto name = [&](const char* of) { return std::string(zeros ? "zeros " : "lean0 ") + of; };
+        for (const int t : {16, 17, 22, 18, 21, 23, 29, 12})
+            run_lean(name(("down " + std::to_string(t)).c_str()).c_str(), {{t, 4096, 768, 10}}, down, true, zeros);
+        run_lean(name("downs 19").c_str(), {{22, 4096, 768, 10}, {23, 4096, 3072, 1}}, down, true, zeros);
+        run_lean(name("downs 33").c_str(), {{16, 4096, 768, 10}, {21, 4096, 3072, 1}}, down, true, zeros);
+        run_lean(name("dense x").c_str(), {{22, 4096, 768, 10}, {21, 4096, 3072, 1}}, down, false, zeros);
+    }
     run_lean("lean odd rows", {{21, 3072, 13, 1}, {18, 768, 7, 10}, {30, 3072, 5, 1}}, mix);
     run_lean("lean mixer 37", {{30, 3072, 24, 1}, {30, 3072, 72, 1}, {21, 3072, 3072, 1}, {21, 3072, 9216, 1}, {21, 3072, 4608, 1}, {21, 3072, 1536, 1}}, mix);
     run_lean("lean mixer 18", {{30, 3072, 24, 1}, {30, 3072, 72, 1}, {23, 3072, 3072, 1}, {21, 3072, 9216, 1}, {21, 3072, 4608, 1}, {21, 3072, 1536, 1}}, mix);

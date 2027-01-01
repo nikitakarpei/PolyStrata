@@ -162,9 +162,9 @@ struct DecodeMat {
 // STRATA_NEMO_MATS: one launch for 1 a mixer's input matrices, 2 the shared expert's and the card's experts', up and down
 const int mats_on = env::env_int_atoi_clamped("STRATA_NEMO_MATS", 0, 0, 3);
 
-// STRATA_NEMO_ENDS: 1 the norms in one pass, 2 the experts' sum normed once and their way up a warp a row, 4 the
-// experts' matrices and 8 a mixer's by lean().
-const int ends_on = env::env_int_atoi_clamped("STRATA_NEMO_ENDS", 0, 0, 15);
+// STRATA_NEMO_ENDS: 1 the norms in one pass, 2 the experts' sum normed once and their way up a warp a row; by lean():
+// 4 the experts' up, 8 a mixer's matrices, 16 the experts' down, whose x is mostly 0.
+const int ends_on = env::env_int_atoi_clamped("STRATA_NEMO_ENDS", 0, 0, 31);
 // lean()'s rows a warp: the experts' up, the shared one's, their down, the shared one's, a mixer's, its BF16 ones
 struct LeanRows {
     int n[6] = {16, 8, 8, 4, 4, 4};
@@ -189,7 +189,7 @@ bool decode_mats(const DecodeMat* mats, int count, const float* x, const void* x
     if (ends_on & 8) {
         int rows[nemochonk::kMatsJobs];
         for (int i = 0; i < count; ++i) rows[i] = lean_rows.n[jobs[i].type == kTypeBF16 ? 5 : 4];
-        if (nemochonk::lean(jobs, count, rows, stream)) return true;
+        if (nemochonk::lean(jobs, count, rows, false, stream)) return true;
     }
     nemochonk::mats(jobs, count, 1, false, stream);
     return true;
@@ -2143,8 +2143,7 @@ void Nemochonk::bell_tail(int il) {
             {(int) L.sh_up.type, n_embd_, n_ff_shexp_, 1, L.sh_up.p, nullptr, nullptr, 0, xq_, 0, 1,
              dec_hid_ + (size_t) n_used_ * (size_t) n_ff_expert_, 0}};
         for (const int m : {16, 17, 3}) bell_mark(il, m);
-        const bool leaner = (ends_on & 4) != 0;
-        if (!(leaner && nemochonk::lean(ups, 2, lean_rows.n, st_))) nemochonk::mats(ups, 2, 4, true, st_);
+        if (!((ends_on & 4) && nemochonk::lean(ups, 2, lean_rows.n, false, st_))) nemochonk::mats(ups, 2, 4, true, st_);
         bell_mark(il, 18);
         nemochonk::sqrelu_q8_1(dec_hid_, dec_hid_q8_, (n_used_ + 1) * n_ff_expert_, 16.0f, st_);
         bell_mark(il, 19);
@@ -2153,7 +2152,7 @@ void Nemochonk::bell_tail(int il) {
              dec_out_, (size_t) latent_},
             {(int) L.sh_down.type, n_ff_shexp_, n_embd_, 1, L.sh_down.p, nullptr, nullptr, 0,
              (const uint8_t*) dec_hid_q8_ + (size_t) n_used_ * hid_q8, 0, 1, fo_, 0}};
-        if (!(leaner && nemochonk::lean(downs, 2, lean_rows.n + 2, st_))) nemochonk::mats(downs, 2, 2, true, st_);
+        if (!((ends_on & 16) && nemochonk::lean(downs, 2, lean_rows.n + 2, true, st_))) nemochonk::mats(downs, 2, 2, true, st_);
     } else {
     lin(L.sh_up, xn_, h_, 1, xq_);
     bell_mark(il, 16);

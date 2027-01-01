@@ -173,6 +173,9 @@ const int ends_on = env::env_int_atoi_clamped("STRATA_NEMO_ENDS", 0, 0, 7);
 // (STRATA_NEMO_ROUTE1 2), and the latents by mats_read().  STRATA_NEMO_READ_SLICE: its tiles a slice, 0 its own choice.
 const int read_on = env::env_int_atoi_clamped("STRATA_NEMO_READ", 0, 0, 31);
 const int read_slice = env::env_int_atoi_clamped("STRATA_NEMO_READ_SLICE", 0, 0, 64);
+// STRATA_NEMO_ROUTER_BF16: the routers are loaded as BF16 where that loses nothing, half the bytes.
+const bool router_half = env::env_flag_default("STRATA_NEMO_ROUTER_BF16", false);
+bool router_fits(const Dev& g) { return (g.type == 0 || g.type == kTypeBF16) && g.scale == 1.0f; }   // decode_router_latent()
 // One decode row's matrices of one input in one launch: xq for the quantized ones, x for BF16.
 bool decode_mats(const DecodeMat* mats, int count, const float* x, const void* xq, void* stream) {
     nemochonk::MatsJob jobs[nemochonk::kMatsJobs] = {};
@@ -2068,12 +2071,13 @@ void Nemochonk::bell_head(int il) {
     if (!moe) return;
     bell_mark(il, 7);
     bool fused = false;
-    if (L.gate_inp.type == 0 && L.gate_inp.scale == 1.0f && B.latent_down.type == kTypeQ8_0 &&
+    if (router_fits(L.gate_inp) && B.latent_down.type == kTypeQ8_0 &&
         B.latent_down.scale == 1.0f)
     {
         const uint16_t* const half = d_bell_gate_.empty() ? nullptr : d_bell_gate_[(size_t) il];
         fused = nemochonk::decode_router_latent(half ? (const void*) half : L.gate_inp.p, B.latent_down.p, shortcut_, xq_short_,
-                                                dec_rl_lat_, n_embd_, n_expert_, latent_, st_, half != nullptr);
+                                                dec_rl_lat_, n_embd_, n_expert_, latent_, st_,
+                                                half || L.gate_inp.type == kTypeBF16);
     }
     if (!fused) {
         lin(L.gate_inp, shortcut_, dec_rl_lat_, 1);
@@ -2276,6 +2280,14 @@ void Nemochonk::bell_token() {
 }
 #endif
 
+bool Nemochonk::router_bf16() const {
+#if defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL)
+    return false;
+#else
+    return router_half;
+#endif
+}
+
 void Nemochonk::layer_head(Layer& L, int il, int n) {
 #if defined(STRATA_GPU_METAL)
     metal_layer_head(L, il, n);
@@ -2351,11 +2363,11 @@ void Nemochonk::layer_head(Layer& L, int il, int n) {
         Layer& Lm = layers_[(size_t) il];
         if (n == 1) {
             bool routed_latent = false;
-            if (Lm.gate_inp.type == 0 && Lm.gate_inp.scale == 1.0f && B.latent_down.type == kTypeQ8_0 &&
+            if (router_fits(Lm.gate_inp) && B.latent_down.type == kTypeQ8_0 &&
                 B.latent_down.scale == 1.0f)
                 routed_latent = nemochonk::decode_router_latent(
                     Lm.gate_inp.p, B.latent_down.p, shortcut_, xq_short_, dec_rl_lat_, n_embd_, n_expert_, latent_,
-                    st_);
+                    st_, Lm.gate_inp.type == kTypeBF16);
             if (!routed_latent) {
                 lin(Lm.gate_inp, shortcut_, dec_rl_lat_, 1);
                 lin(B.latent_down, shortcut_, dec_rl_lat_ + n_expert_, 1, xq_short_);
@@ -2411,7 +2423,9 @@ void Nemochonk::layer_head(Layer& L, int il, int n) {
         } else {
             // Queue router AND latent_down + pinned D2H before the mixer behind moe_ev_, so moe_ffn() never stalls
             // the GPU stream waiting for mixer + shared expert to finish before launching CPU experts and PCIe copies.
-            const uint16_t* gate = (read_on & 16) && !d_bell_gate_.empty() ? d_bell_gate_[(size_t) il] : nullptr;
+            const void* gate = nullptr;
+            if (read_on & 16)
+                gate = Lm.gate_inp.type == kTypeBF16 ? Lm.gate_inp.p : d_bell_gate_.empty() ? nullptr : d_bell_gate_[(size_t) il];
             const nemochonk::ReadMat both[2] = {{(int) kTypeBF16, gate, n_expert_, rl_},
                                                 {(int) B.latent_down.type, B.latent_down.p, latent_, latent_in_}};
             if (!gate || B.latent_down.scale != 1.0f ||   // no mixer has run yet: the place of the conv's output is free
@@ -3976,11 +3990,12 @@ void Nemochonk::draft_step(int32_t token, int i) {
     // layer_head() does, so routing runs while the card does the attention.
     rms_norm(x, fp(B.ffn_pre_exp_norm), shortcut_, n_embd_, 1, rms_eps_, st_);
     bool routed_latent = false;
-    if (L.gate_inp.type == 0 && L.gate_inp.scale == 1.0f && B.latent_down.type == kTypeQ8_0 &&
+    if (router_fits(L.gate_inp) && B.latent_down.type == kTypeQ8_0 &&
         B.latent_down.scale == 1.0f && xq_short_) {
         kernels::native_quantize_q8_1(shortcut_, xq_short_, n_embd_, 1, st_);
         routed_latent = nemochonk::decode_router_latent(L.gate_inp.p, B.latent_down.p, shortcut_, xq_short_,
-                                                        dec_rl_lat_, n_embd_, n_expert_, latent_, st_);
+                                                        dec_rl_lat_, n_embd_, n_expert_, latent_, st_,
+                                                        L.gate_inp.type == kTypeBF16);
     }
     if (!routed_latent) {
         lin(L.gate_inp, shortcut_, dec_rl_lat_, 1);

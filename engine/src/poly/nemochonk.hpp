@@ -48,6 +48,7 @@ public:
 protected:
     void load_geometry() override;
     void load_layer(int il) override;
+    bool router_bf16() const override;
     void begin_pass() override;
     void on_loaded() override;
     size_t recurrent_floats() const override;

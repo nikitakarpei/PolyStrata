@@ -1,0 +1,73 @@
+name: Test build (Windows, sm_86)
+
+on:
+  push:
+    branches: [test-iq2]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: test-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 180
+    env:
+      CUDA_WIN_INSTALLER_SHA256: 00c03dcc82007bc1c323c50d64bc2c25bdcffb1846a187889a3b86f6a3050841
+      CCACHE_DIR: ${{ github.workspace }}\.ccache
+      CCACHE_MAXSIZE: 2G
+      CCACHE_BASEDIR: ${{ github.workspace }}
+      CCACHE_NOHASHDIR: '1'
+      CCACHE_COMPRESS: '1'
+      CCACHE_SLOPPINESS: pch_defines,time_macros,locale
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install ninja and ccache
+        shell: pwsh
+        run: |
+          choco install ninja ccache --no-progress -y
+          if ($LASTEXITCODE -ne 0) { throw "choco install failed with exit code $LASTEXITCODE" }
+      - name: Install the CUDA 13.0.2 toolkit
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $installer = Join-Path $env:RUNNER_TEMP 'cuda_13.0.2_windows_network.exe'
+          curl.exe -fsSL --retry 3 -o $installer 'https://developer.download.nvidia.com/compute/cuda/13.0.2/network_installers/cuda_13.0.2_windows_network.exe'
+          if ($LASTEXITCODE -ne 0) { throw 'download failed' }
+          $sha = (Get-FileHash -Algorithm SHA256 -Path $installer).Hash.ToLowerInvariant()
+          if ($sha -ne $env:CUDA_WIN_INSTALLER_SHA256) { throw "installer SHA-256 is $sha" }
+          $parts = 'nvcc', 'crt', 'nvvm', 'cudart', 'cublas', 'cublas_dev', 'curand', 'curand_dev', 'thrust', 'nvtx', 'nvfatbin', 'nvjitlink', 'nvptxcompiler', 'cuobjdump', 'nvprune', 'nvml_dev' | ForEach-Object { "${_}_13.0" }
+          $p = Start-Process -FilePath $installer -ArgumentList (@('-s') + $parts) -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "installer exited with $($p.ExitCode)" }
+          $root = 'C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.0'
+          & "$root\bin\nvcc.exe" --version
+          "CUDA_PATH_V13_0=$root", "CUDA_PATH=$root" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "$root\bin", "$root\bin\x64" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+      - uses: actions/cache@v4
+        with:
+          path: .ccache
+          key: test-iq2-${{ github.sha }}
+          restore-keys: test-iq2-
+      - name: Build for sm_86 only
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python -c "import pathlib, re; p = pathlib.Path('terminal/tools/make_poly_release.py'); s, n = re.subn(r'(?m)^ARCHS = \[.*?\]', 'ARCHS = [86]', p.read_text(encoding='utf-8')); assert n == 1; p.write_text(s, encoding='utf-8')"
+          python terminal/tools/make_poly_release.py "$env:RUNNER_TEMP\out" --skip-clean-check --compiler-launcher ccache --msvc-z7
+          if ($LASTEXITCODE -ne 0) { throw "make_poly_release.py failed ($LASTEXITCODE)" }
+          Get-ChildItem "$env:RUNNER_TEMP\out" -Filter *.zip | Get-FileHash -Algorithm SHA256 | Format-List
+      - uses: actions/upload-artifact@v4
+        with:
+          name: strata-poly-windows-sm86
+          path: ${{ runner.temp }}\out\*.zip
+          if-no-files-found: error
+          retention-days: 14

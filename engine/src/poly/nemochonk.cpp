@@ -80,7 +80,7 @@ constexpr float kMinWeightSum = 6.103515625e-5f;
 struct NemoProfile {
     int mode = 0;
     int every = 16;   ///< frames a printed line averages (STRATA_NEMO_PROFILE_EVERY; a long prompt is many frames)
-    double acc[32] = {};
+    double acc[40] = {};
     int frames = 0;
     NemoProfile() {
         mode = env::env_int_atoi_clamped("STRATA_NEMO_PROFILE", 0, INT_MIN, INT_MAX);
@@ -91,11 +91,12 @@ NemoProfile& nprof() {
     static NemoProfile p;
     return p;
 }
-const char* const kNemoProfNames[32] = {
+const char* const kNemoProfNames[40] = {
     "pre_norm", "mixer", "ffn_pre", "ffn", "post", "gdp_proj", "gdp_conv", "gdp_recur", "gdp_wo",
     "attn_proj", "attn_idx", "attn_core", "attn_wo", "moe_router", "moe_shared", "moe_experts",
     "moe_out", "dense_ffn", "output", "cpu_host", "event_wait", "moe_cached", "layer_host", "moe_host",
     "prompt_copy", "route_host", "layer_total", "prompt_route_host", "route_mats", "route_pick", "route_ids", "route_queue",
+    "exp_sort", "exp_held", "exp_input", "exp_copy", "exp_loaded", "exp_add",
 };
 inline double nemo_now_ms() {
     using clock = std::chrono::steady_clock;
@@ -121,7 +122,7 @@ void nemo_prof_frame(int n) {
     ++p.frames;
     if (p.frames < p.every) return;
     std::fprintf(stderr, "nemo prof%s n=%d frames=%d:", p.mode == 1 ? "[sync]" : "[host]", n, p.frames);
-    for (int i = 0; i < 32; ++i) {
+    for (int i = 0; i < 40; ++i) {
         if (p.acc[i] > 0.0) std::fprintf(stderr, " %s=%.2f", kNemoProfNames[i], p.acc[i] / p.frames);
     }
     std::fprintf(stderr, "\n");
@@ -3368,6 +3369,14 @@ void Nemochonk::moe_ffn(const Block& B, int il, int n) {
         float* lin_h = h_prompt_in_;
         float* lat_h = h_prompt_out_;
         const double cp0 = pmode ? nemo_now_ms() : 0.0;
+        double e0 = cp0;
+        const auto part = [&](int slot, bool card) {
+            if (!ps) return;
+            if (card) nemo_profile_sync(cs(st_));
+            const double t1 = nemo_now_ms();
+            nemo_prof_add(slot, t1 - e0);
+            e0 = t1;
+        };
         const bool use_gpu = gqa_on_ && gqa_layer_ok(L) && gqa_desc_ != nullptr &&
                              (size_t) n <= gqa_max_prompt_rows_ && (L.gu2() % 16) == 0 &&
                              (L.d_bytes % 16) == 0;
@@ -3766,9 +3775,11 @@ void Nemochonk::moe_ffn(const Block& B, int il, int n) {
                                cudaMemcpyHostToDevice, cs(st_)),
                "prompt gpu descriptors");
             ck(cudaMemsetAsync(latent_out_, 0, nl * sizeof(float), cs(st_)), "latent out zero");
+            part(32, false);
             for (int ci = 0; ci < n_res_chunks; ++ci) launch_chunk(ci);
             flush_gpu_queue(st_);
         }
+        part(33, true);
         if (par_copy_no_cpu) {
             // No CPU experts to run on this call: fill the 4 pinned bounce slots in parallel via the existing worker
             // pool while the GPU executes n_res_chunks, saturating PCIe H2D without spawning extra threads.
@@ -3833,6 +3844,7 @@ void Nemochonk::moe_ffn(const Block& B, int il, int n) {
         if (cpu_any) {
             if (h_prompt_in_async_ && h_prompt_in_ev_)
                 ck(cudaEventSynchronize((cudaEvent_t) h_prompt_in_ev_), "prompt latent d2h");
+            part(34, false);
             strata::poly::cpu_experts(*workers_, prompt_ce_.data(), (int) prompt_ce_.size(), n, (int) L.gu_type,
                                       (int) L.u_type, (int) L.d_type, latent_, n_ff_expert_, lin_h, 16.0f, false,
                                       lat_h, nullptr, nullptr, nullptr, 0.f, 0.f, true);
@@ -3841,6 +3853,7 @@ void Nemochonk::moe_ffn(const Block& B, int il, int n) {
         }
         h_prompt_in_async_ = false;
         if (pmode) nemo_prof_add(19, nemo_now_ms() - cc0);
+        if (ps) e0 = nemo_now_ms();
         const double join_t0 = route_stats ? nemo_now_ms() : 0.0;
         copy_guard.join();
         if (route_stats)
@@ -3851,8 +3864,10 @@ void Nemochonk::moe_ffn(const Block& B, int il, int n) {
         if (copy_err != cudaSuccess) ck(copy_err, "streamed expert copy");
         if (!copy_list.empty() && n_stream_chunks > 0 && gqa_copy_done_ev_)
             ck(cudaStreamWaitEvent(cs(st_), (cudaEvent_t) gqa_copy_done_ev_, 0), "streamed expert wait");
+        part(35, true);
         copy_unwind_guard.committed = true;
         for (int ci = n_res_chunks; ci < n_total_chunks; ++ci) launch_chunk(ci);
+        part(36, true);
         if (n_stream_chunks > 0 && gqa_stage_use_ev_) {
             ck(cudaEventRecord((cudaEvent_t) gqa_stage_use_ev_, cs(st_)), "stage use ev");
             gqa_stage_use_armed_ = true;
@@ -3869,6 +3884,7 @@ void Nemochonk::moe_ffn(const Block& B, int il, int n) {
         } else {
             ck(cudaMemsetAsync(latent_out_, 0, nl * sizeof(float), cs(st_)), "latent out zero");
         }
+        part(37, true);
         if (pmode) {
             nemo_prof_add(15, nemo_now_ms() - ex0);
             nemo_prof_add(24, nemo_now_ms() - cp0);

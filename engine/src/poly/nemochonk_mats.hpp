@@ -27,4 +27,6 @@ bool mats_type(int type);
 /// The bits of iq_mmvq() for the quantized types.  A matrix of few long rows goes first: last, its rows end the launch alone.
 void mats(const MatsJob* jobs, int n, int rows, bool staged, void* stream);
 
+/// mats() with less work a weight, for inputs of 768, 3072 and 4096 values; false: not these jobs.
+bool lean(const MatsJob* jobs, int n, int rows, int how, void* stream);
 }  // namespace strata::poly::nemochonk

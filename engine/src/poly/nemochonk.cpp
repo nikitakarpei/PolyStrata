@@ -95,7 +95,7 @@ const char* const kNemoProfNames[32] = {
     "pre_norm", "mixer", "ffn_pre", "ffn", "post", "gdp_proj", "gdp_conv", "gdp_recur", "gdp_wo",
     "attn_proj", "attn_idx", "attn_core", "attn_wo", "moe_router", "moe_shared", "moe_experts",
     "moe_out", "dense_ffn", "output", "cpu_host", "event_wait", "moe_cached", "layer_host", "moe_host",
-    "prompt_copy", "route_host", "layer_total", "prompt_route_host",
+    "prompt_copy", "route_host", "layer_total", "prompt_route_host", "route_mats", "route_pick", "route_ids", "route_queue",
 };
 inline double nemo_now_ms() {
     using clock = std::chrono::steady_clock;
@@ -121,7 +121,7 @@ void nemo_prof_frame(int n) {
     ++p.frames;
     if (p.frames < p.every) return;
     std::fprintf(stderr, "nemo prof%s n=%d frames=%d:", p.mode == 1 ? "[sync]" : "[host]", n, p.frames);
-    for (int i = 0; i < 28; ++i) {
+    for (int i = 0; i < 32; ++i) {
         if (p.acc[i] > 0.0) std::fprintf(stderr, " %s=%.2f", kNemoProfNames[i], p.acc[i] / p.frames);
     }
     std::fprintf(stderr, "\n");
@@ -2301,6 +2301,7 @@ void Nemochonk::layer_head(Layer& L, int il, int n) {
     double t0 = host_start;
     auto mark = [&](int slot) {
         if (!prof) return;
+        if (slot == 13 || slot > 27) nemo_prof_add(31, nemo_now_ms() - t0);   // queueing alone, before the wait
         if (ps) nemo_profile_sync(cs(st_));
         const double t1 = nemo_now_ms();
         nemo_prof_add(slot, t1 - t0);
@@ -2434,15 +2435,18 @@ void Nemochonk::layer_head(Layer& L, int il, int n) {
                 lin(Lm.gate_inp, shortcut_, rl_, n);
                 lin(B.latent_down, shortcut_, latent_in_, n);
             }
+            if (ps) mark(28);
             if (route_gpu_) {
                 nemochonk::moe_route(rl_, fp(B.probs_b_dev), d_route_ids_, d_route_w_, n, n_expert_, n_used_,
                                      kMinWeightSum, w_scale_, w_norm_ ? 1 : 0, st_);
+                if (ps) mark(29);
                 ck(cudaMemcpyAsync(h_route_ids_, d_route_ids_, (size_t) n * (size_t) n_used_ * sizeof(int32_t),
                                    cudaMemcpyDeviceToHost, cs(st_)),
                    "router ids");
                 ck(cudaMemcpyAsync(h_route_w_, d_route_w_, (size_t) n * (size_t) n_used_ * sizeof(float),
                                    cudaMemcpyDeviceToHost, cs(st_)),
                    "router weights");
+                if (ps) mark(30);
             } else {
                 ck(cudaMemcpyAsync(h_prompt_log_, rl_, (size_t) n * (size_t) n_expert_ * sizeof(float),
                                    cudaMemcpyDeviceToHost, cs(st_)),

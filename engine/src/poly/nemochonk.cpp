@@ -10,6 +10,7 @@
 #include "vram_physical.hpp"
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
 #include "dflash2_poly.hpp"
+#include "nemochonk_attn1.hpp"
 #include "nemochonk_kernels.hpp"
 #include "qwen4_kernels.hpp"
 #include "qwen4_lm_head_sm120.hpp"
@@ -1838,6 +1839,7 @@ void Nemochonk::bell_times() {
         if (B.mixer != Mixer::kGdp) {
             bell_fine_[5] += ms(1, 11);
             bell_fine_[6] += ms(11, 12);
+            if (t[14] > t[11]) bell_fine_[16] += ms(14, 12);
             bell_fine_[7] += ms(12, 13);
             bell_fine_[8] += ms(13, 2);
         }
@@ -1861,11 +1863,11 @@ void Nemochonk::bell_times() {
     std::fprintf(stderr,
                  "nemo bell fine: route: norm %.3f router %.3f picks %.3f ring %.3f quant %.3f | attn: proj %.3f index %.3f "
                  "look %.3f out %.3f | between: head %.3f choose %.3f idle %.3f | cpu in idle: caller %.3f swaps %.3f "
-                 "run %.3f launch %.3f\n",
+                 "run %.3f launch %.3f | select %.3f idle launches %.2f queued at %.3f\n",
                  bell_fine_[0] / n, bell_fine_[1] / n, bell_fine_[2] / n, bell_fine_[3] / n, bell_fine_[4] / n,
                  bell_fine_[5] / n, bell_fine_[6] / n, bell_fine_[7] / n, bell_fine_[8] / n, bell_fine_[9] / n,
                  bell_fine_[10] / n, bell_fine_[11] / n, bell_fine_[12] / n, bell_fine_[13] / n, bell_fine_[14] / n,
-                 bell_fine_[15] / n);
+                 bell_fine_[15] / n, bell_fine_[16] / n, bell_fine_[17] / n, bell_fine_[18] / n);
     std::memset(bell_fine_, 0, sizeof(bell_fine_));
     std::memset(bell_ms_, 0, sizeof(bell_ms_));
     bell_t_tokens_ = 0;
@@ -2059,6 +2061,7 @@ void Nemochonk::bell_token() {
             if (work.empty()) return;
             if (part >= bell_g_.size()) bell_g_.resize(part + 1, nullptr);
             void*& g = bell_g_[part++];
+            if (h_bell_t_ && part > 1 && cudaStreamQuery(cs(st_)) == cudaSuccess) bell_fine_[17] += 1.0;
             if (!g) bell_wait_for(queued);   // a recording may wait for the card, so the card must not wait for us
             run_or_capture(g, [&] {
                 for (const auto& f : work) f();
@@ -2086,6 +2089,7 @@ void Nemochonk::bell_token() {
             if (bell_mode_ == 1) flush();
         }
         flush();
+        if (h_bell_t_) bell_fine_[18] += nemo_now_ms() - bell_cpu_start_;
         bell_wait_for(bell_layers_.size());
     } catch (...) {
         auto* const bell = (nemochonk::DecodeBell*) h_bell_;
@@ -2603,8 +2607,26 @@ void Nemochonk::attn_layer(Block& B, int il, int n, int64_t pos) {
     const DecodeMat attn_proj[5] = {
         {&B.wq_a, q_}, {&B.wk_a, k_}, {&B.wv_a, v_}, {&B.idx_k, h_}, {&B.idx_proj, idx_w_},
     };
-    const bool attn_batched = decode_q8_many(n_embd_, n, attn_proj, 5, xq_, st_);
-    if (!attn_batched) {
+    // STRATA_NEMO_ATTN1: a written token's attention by nemochonk_attn1.cu. 1: the look, 2: the picks, 4: the inputs.
+    static const int attn1_on = env::env_int_atoi_clamped("STRATA_NEMO_ATTN1", 0, 0, 7);
+    const int attn1 = n == 1 && kv_q8_ && n_head_attn_ == 16 && head_dim_ == 256 && n_kv_attn_ == 1 ? attn1_on : 0;
+    const auto bf16 = [&](const Dev& w, int n_out) {
+        return w.p && w.type == kTypeBF16 && w.scale == 1.0f && w.n_in == n_embd_ && w.n_out == n_out;
+    };
+    const bool inputs1 = (attn1 & 4) && idx_heads_ == 4 && idx_dim_ == 128 && n_embd_ <= nemochonk::kAttn1MaxIn &&
+                         n_embd_ % 256 == 0 && bf16(B.wk_a, 256) && bf16(B.wv_a, 256) && bf16(B.idx_k, 128) &&
+                         bf16(B.idx_q_b, 512) && B.idx_proj.type == kTypeF32 && B.idx_proj.scale == 1.0f;
+    const bool attn_batched = !inputs1 && decode_q8_many(n_embd_, n, attn_proj, 5, xq_, st_);
+    if (inputs1) {
+        lin(B.wq_a, xn_, q_, 1, xq_);
+        if (need_idx) layer_norm(xn_, fp(B.idx_q_norm), fp(B.idx_q_norm_b), fo_, n_embd_, 1, idx_norm_eps_, st_);
+        const size_t at = (size_t) pos;
+        const nemochonk::Attn1Inputs in{B.wk_a.p, B.wv_a.p, B.idx_k.p, need_idx ? B.idx_q_b.p : nullptr, B.idx_proj.p,
+                                        xn_, fo_, fp(B.idx_k_norm), fp(B.idx_k_norm_b),
+                                        B.k_codes + at * 256, B.v_codes + at * 256, B.k_scales + at * 8,
+                                        B.v_scales + at * 8, B.idx_keys + at * 128, idx_q_, idx_w_};
+        nemochonk::attn1_inputs(in, n_embd_, idx_norm_eps_, st_);
+    } else if (!attn_batched) {
         lin(B.wq_a, xn_, q_, n, xq_);
         lin_pair(B.wk_a, B.wv_a, xn_, k_, v_, n, xq_);
         if (kv_q8_) {
@@ -2675,13 +2697,18 @@ void Nemochonk::attn_layer(Block& B, int il, int n, int64_t pos) {
                                          opt_.max_context, idx_dim_, idx_heads_, pos + r0, c,
                                          1.0f / sqrtf((float) (idx_dim_ * idx_heads_)), st_);
             }
-            idx_select(score_, opt_.max_context, sel_ + (size_t) r0 * (size_t) idx_top_k_, idx_top_k_,
+            if (bell_open_) bell_mark(il, 14);
+            if (attn1 & 2) nemochonk::attn1_select(score_, (int) pos + 1, sel_, idx_top_k_, st_);
+            else idx_select(score_, opt_.max_context, sel_ + (size_t) r0 * (size_t) idx_top_k_, idx_top_k_,
                                 idx_top_k_, 1, pos + r0, c, st_);
             r0 += c;
         }
     }
     mark(10);
-    nemochonk::attend(q_, B.k_cache, B.v_cache, sel_, idx_top_k_, idx_top_k_, dense, pos, n, n_head_attn_, head_dim_,
+    if (attn1 & 1)
+        nemochonk::attn1_look(q_, B.k_codes, B.k_scales, B.v_codes, B.v_scales, need_idx ? sel_ : nullptr,
+                              need_idx ? idx_top_k_ : (int) pos + 1, 1.0f / sqrtf((float) head_dim_), att_, att_part_, st_);
+    else nemochonk::attend(q_, B.k_cache, B.v_cache, sel_, idx_top_k_, idx_top_k_, dense, pos, n, n_head_attn_, head_dim_,
                       1.0f / sqrtf((float) head_dim_), att_, att_part_, st_,
                       kv_q8_ ? B.k_codes : nullptr, kv_q8_ ? B.k_scales : nullptr,
                       kv_q8_ ? B.v_codes : nullptr, kv_q8_ ? B.v_scales : nullptr);

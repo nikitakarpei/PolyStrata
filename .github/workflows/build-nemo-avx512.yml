@@ -71,3 +71,42 @@ jobs:
           path: ${{ runner.temp }}\out\*.zip
           if-no-files-found: error
           retention-days: 14
+  kernels:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    env:
+      CUDA_WIN_INSTALLER_SHA256: 00c03dcc82007bc1c323c50d64bc2c25bdcffb1846a187889a3b86f6a3050841
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install the CUDA 13.0.2 toolkit
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $installer = Join-Path $env:RUNNER_TEMP 'cuda_13.0.2_windows_network.exe'
+          curl.exe -fsSL --retry 3 -o $installer 'https://developer.download.nvidia.com/compute/cuda/13.0.2/network_installers/cuda_13.0.2_windows_network.exe'
+          if ($LASTEXITCODE -ne 0) { throw 'download failed' }
+          $sha = (Get-FileHash -Algorithm SHA256 -Path $installer).Hash.ToLowerInvariant()
+          if ($sha -ne $env:CUDA_WIN_INSTALLER_SHA256) { throw "installer SHA-256 is $sha" }
+          $parts = 'nvcc', 'crt', 'nvvm', 'cudart', 'cublas', 'cublas_dev', 'curand', 'curand_dev', 'thrust', 'nvtx', 'nvfatbin', 'nvjitlink', 'nvptxcompiler', 'cuobjdump', 'nvprune', 'nvml_dev' | ForEach-Object { "${_}_13.0" }
+          $p = Start-Process -FilePath $installer -ArgumentList (@('-s') + $parts) -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "installer exited with $($p.ExitCode)" }
+          $root = 'C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.0'
+          & "$root\bin\nvcc.exe" --version
+          "CUDA_PATH_V13_0=$root", "CUDA_PATH=$root" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "$root\bin", "$root\bin\x64" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+      - name: Build the test of the one-token attention
+        shell: pwsh
+        run: |
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
+          $nvcc = 'nvcc -std=c++20 -O2 --gpu-architecture sm_86 -Xcompiler "/std:c++20 /Zc:preprocessor /EHsc /DNOMINMAX" -Iengine/include -Iengine/src/poly -Iengine/src/kernels/cuda -Iengine/src -o attn1test.exe engine/src/poly/nemochonk_attn1_test.cu engine/src/poly/nemochonk_attn1.cu engine/src/poly/nemochonk_kernels.cu'
+          Set-Content build.bat "@echo off`r`ncall `"$vs\VC\Auxiliary\Build\vcvars64.bat`"`r`n$nvcc"
+          cmd /c build.bat
+          if ($LASTEXITCODE -ne 0) { throw "nvcc failed ($LASTEXITCODE)" }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: attn1test
+          path: attn1test.exe
+          if-no-files-found: error
+          retention-days: 7

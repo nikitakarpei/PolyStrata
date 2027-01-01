@@ -13,6 +13,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <functional>
 #include <vector>
 
 namespace strata::poly {
@@ -173,6 +174,27 @@ private:
     void dense_ffn(const Block& B, int il, int n);
     void moe_ffn(const Block& B, int il, int n);
     void destroy_decode_graphs();
+    void run_or_capture(void*& slot, const std::function<void()>& fn);
+    // STRATA_NEMO_BELL: a written token's layers queued at once, with the picks made on the card.
+    void bell_init();
+    bool bell_usable() const;
+    void bell_token();
+    void bell_serve_ready();
+    void bell_wait_for(size_t layers);
+    void bell_answer(int il);
+    void bell_head(int il);
+    void bell_tail(int il);
+    int bell_mode_ = 0;                 ///< 1: a recording a layer, 2: one from attention layer to attention layer
+    bool bell_open_ = false;            ///< this token's layers were all queued by its first layer_head()
+    void* h_bell_ = nullptr;            ///< pinned: nemochonk::DecodeBell
+    int32_t *h_bell_ids_ = nullptr, *d_bell_ids_ = nullptr;
+    float *h_bell_w_ = nullptr, *d_bell_w_ = nullptr;
+    void **h_bell_slots_ = nullptr, **d_bell_slots_ = nullptr;   ///< layers * experts: where each is in VRAM
+    uint32_t* d_bell_seq_ = nullptr;
+    uint32_t bell_seen_ = 0;            ///< the card's layers answered so far, over all tokens
+    size_t bell_done_ = 0;              ///< and in this token
+    std::vector<int> bell_layers_;      ///< the layers with experts, in order
+    std::vector<void*> bell_g_;
     int latent_dim() const { return latent_; }
     bool gqa_layer_ok(const Layer& L) const;
 

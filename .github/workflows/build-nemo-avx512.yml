@@ -2,7 +2,7 @@ name: Build strata-poly with the AVX-512 IQ2 kernels (Windows, sm_86)
 
 on:
   push:
-    branches: [nemo-avx512]
+    branches: [nemo-avx512, nemo-doorbell]
   workflow_dispatch:
 
 permissions:

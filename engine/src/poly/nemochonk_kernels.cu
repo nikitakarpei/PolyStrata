@@ -1,4 +1,5 @@
 // src/poly/nemochonk_kernels.cu - strata-poly kernels for Mistral 5 Nano (NemoChonk 95B-A7B).
+#include "bell.cuh"
 #include "nemochonk_kernels.hpp"
 #include "poly_env.hpp"
 
@@ -1692,6 +1693,53 @@ __global__ void moe_route_kernel(const float* __restrict__ logits, const float* 
     }
 }
 
+__global__ void bell_ring_kernel(const int32_t* __restrict__ ids, const float* __restrict__ w,
+                                 const void* const* __restrict__ slots, int n_used, const float* __restrict__ x, int n,
+                                 int32_t* h_ids, float* h_w, float* hx, DecodeBell* bell, uint32_t* seq) {
+    __shared__ int miss;
+    if (threadIdx.x == 0) {
+        int any = 0;
+        for (int k = 0; k < n_used; ++k) {
+            h_ids[k] = ids[k];
+            h_w[k] = w[k];
+            any |= w[k] != 0.0f && !slots[ids[k]];
+        }
+        miss = any;
+    }
+    __syncthreads();
+    if (miss)
+        for (int i = (int) threadIdx.x; i < n; i += (int) blockDim.x) hx[i] = x[i];
+    __threadfence_system();
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        const uint32_t s = seq[0] + 1;
+        seq[0] = s;
+        seq[1] = (uint32_t) miss;
+        bell_poke(&bell->passed, s);
+    }
+}
+
+__global__ void bell_take_kernel(const float* __restrict__ gpu_out, const int32_t* __restrict__ ids,
+                                 const float* __restrict__ w, const void* const* __restrict__ slots, int n_used,
+                                 const float* hy, const DecodeBell* bell, const uint32_t* __restrict__ seq,
+                                 float* __restrict__ out, int n) {
+    const int tid = (int) threadIdx.x;
+    bool have[16];
+    for (int k = 0; k < n_used; ++k) have[k] = w[k] != 0.0f && slots[ids[k]];
+    for (int d = tid; d < n; d += (int) blockDim.x) {
+        float acc = 0.0f;
+        for (int k = 0; k < n_used; ++k)
+            if (have[k]) acc += w[k] * gpu_out[(size_t) k * (size_t) n + (size_t) d];
+        out[d] = acc;
+    }
+    if (!seq[1]) return;
+    if (tid == 0)
+        while ((int32_t) (bell_peek(&bell->ack) - seq[0]) < 0 && !bell_peek(&bell->abort)) bell_pause();
+    __syncthreads();
+    __threadfence_system();
+    for (int d = tid; d < n; d += (int) blockDim.x) out[d] = out[d] + *(const volatile float*) (hy + d);
+}
+
 constexpr int kIdxTile = 32;
 
 // One warp computes the combined 4-head score of keys from a shared 32-key tile: 4 groups of 8 lanes hold the four
@@ -3061,6 +3109,19 @@ void attend(const float* q, const uint16_t* k_cache, const uint16_t* v_cache, co
                                                      v_scales);
     }
     check_launch("attend");
+}
+
+void bell_ring(const int32_t* ids, const float* w, const void* const* slots, int n_used, const float* x, int n,
+               int32_t* h_ids, float* h_w, float* hx, DecodeBell* bell, uint32_t* seq, void* stream) {
+    bell_ring_kernel<<<1, 256, 0, (cudaStream_t) stream>>>(ids, w, slots, n_used, x, n, h_ids, h_w, hx, bell, seq);
+    check_launch("bell_ring");
+}
+
+void bell_take(const float* gpu_out, const int32_t* ids, const float* w, const void* const* slots, int n_used,
+               const float* hy, const DecodeBell* bell, const uint32_t* seq, float* out, int n, void* stream) {
+    if (n_used > 16) throw std::runtime_error("nemochonk bell_take: more than 16 experts");
+    bell_take_kernel<<<1, 256, 0, (cudaStream_t) stream>>>(gpu_out, ids, w, slots, n_used, hy, bell, seq, out, n);
+    check_launch("bell_take");
 }
 
 void moe_route(const float* logits, const float* bias, int32_t* ids, float* ws, int rows, int n_expert, int n_used,

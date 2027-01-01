@@ -101,6 +101,23 @@ void gdp_recurrence(const float* q_norm, const float* k_norm, const float* v_con
                     int rows, int heads, int dim, int v_dim, int r, float eps, void* stream,
                     float* snap = nullptr, size_t snap_stride = 0, unsigned snaps = 0, bool ro_mode = false);
 
+/// The bell of a written token whose layers are queued ahead of the CPU: pinned words the card and the host share.
+struct DecodeBell {
+    volatile uint32_t passed;   ///< MoE layers the card has routed so far
+    uint32_t pad0[15];
+    volatile uint32_t ack;      ///< MoE layers the host has answered so far
+    uint32_t pad1[15];
+    volatile uint32_t abort;    ///< the host gave up: every wait ends at once
+    uint32_t pad2[15];
+};
+/// Hands a layer's picks to the host: ids and w into h_ids and h_w, x (n floats) into hx when a pick with a weight has
+/// no matrix in `slots`, then bell->passed.  seq[0] counts the layers; seq[1] says whether bell_take() has to wait.
+void bell_ring(const int32_t* ids, const float* w, const void* const* slots, int n_used, const float* x, int n,
+               int32_t* h_ids, float* h_w, float* hx, DecodeBell* bell, uint32_t* seq, void* stream);
+/// out = sum of w[k] * gpu_out[k] over the picks in VRAM, plus the host's share hy where bell_ring() asked for one.
+void bell_take(const float* gpu_out, const int32_t* ids, const float* w, const void* const* slots, int n_used,
+               const float* hy, const DecodeBell* bell, const uint32_t* seq, float* out, int n, void* stream);
+
 /// Top-k routing of a prompt chunk's rows as Nemochonk::route() does it on the CPU: one warp a row, a pick is the
 /// largest sigmoid(logits) + bias (the smaller expert id on ties), its weight the sigmoid of that expert,
 /// normalized over the picks (at least min_sum) and scaled by w_scale when that is not 0.  n_expert is a multiple

@@ -15,6 +15,7 @@
 #include "qwen4_lm_head_sm120.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/native_mmvq.hpp"
+#include "strata/platform/cpu_relax.hpp"
 #endif
 
 #include "strata/quant/act.hpp"
@@ -944,6 +945,7 @@ void Nemochonk::alloc_caches() {
         h_dec_lat_ = h_dec_log_ + n_expert_;
         h_dec_cpu_ = (float*) hmalloc((size_t) latent_ * sizeof(float), "nemochonk cpu latent");
     }
+    bell_init();
     if (!h_prompt_in_ && latent_ > 0) {
         const size_t max_rows = (size_t) std::max({rows_, opt_.prompt_batch, kWinMaxRows});
         if (max_rows == 0) throw std::logic_error("nemochonk: no prompt rows");
@@ -1120,6 +1122,9 @@ void Nemochonk::destroy_decode_graphs() {
             g = nullptr;
         }
     }
+    for (void* g : bell_g_)
+        if (g) (void) cudaGraphExecDestroy((cudaGraphExec_t) g);
+    bell_g_.clear();
     dec_g_scratch_ = nullptr;
     dec_g_state_ = nullptr;
     dec_g_failed_ = false;
@@ -1148,6 +1153,8 @@ Nemochonk::~Nemochonk() {
     if (h_prompt_in_ev_) cudaEventDestroy((cudaEvent_t) h_prompt_in_ev_);
     if (h_dec_log_) hfree(h_dec_log_);
     if (h_dec_cpu_) hfree(h_dec_cpu_);
+    for (void* p : {h_bell_, (void*) h_bell_ids_, (void*) h_bell_w_, (void*) h_bell_slots_})
+        if (p) hfree(p);
     if (h_prompt_in_) hfree(h_prompt_in_);
     if (h_prompt_out_) hfree(h_prompt_out_);
     if (h_prompt_log_) hfree(h_prompt_log_);
@@ -1680,6 +1687,304 @@ void Nemochonk::on_graph_launch() {
 
 // ---------------------------------------------------------------- forward
 
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+void Nemochonk::run_or_capture(void*& slot, const std::function<void()>& fn) {
+    if (slot) {
+        ck(cudaGraphLaunch((cudaGraphExec_t) slot, cs(st_)), "nemochonk dec graph launch");
+        return;
+    }
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(cs(st_), &cap) == cudaSuccess && cap != cudaStreamCaptureStatusNone) {
+        fn();
+        return;
+    }
+    cudaGraph_t g = nullptr;
+    cudaError_t ee = cudaSuccess;
+    bool begin_ok = false;
+    {
+        const auto swap_cap_lk = quiesce_swaps_for_capture();
+        begin_ok = (cudaStreamBeginCapture(cs(st_), cudaStreamCaptureModeThreadLocal) == cudaSuccess);
+        if (begin_ok) {
+            try {
+                fn();
+            } catch (...) {
+                if (cudaStreamEndCapture(cs(st_), &g) == cudaSuccess && g) (void) cudaGraphDestroy(g);
+                (void) cudaGetLastError();
+                throw;
+            }
+            ee = cudaStreamEndCapture(cs(st_), &g);
+        }
+    }
+    if (!begin_ok || ee != cudaSuccess || !g) {
+        if (g) (void) cudaGraphDestroy(g);
+        (void) cudaGetLastError();
+        dec_g_failed_ = true;
+        fn();
+        return;
+    }
+    cudaGraphExec_t exec = nullptr;
+    const cudaError_t ie = cudaGraphInstantiateWithFlags(&exec, g, 0);
+    (void) cudaGraphDestroy(g);
+    if (ie != cudaSuccess || !exec) {
+        (void) cudaGetLastError();
+        dec_g_failed_ = true;
+        fn();
+        return;
+    }
+    slot = (void*) exec;
+    dec_g_scratch_ = scratch_;
+    dec_g_state_ = state_;
+    ck(cudaGraphLaunch(exec, cs(st_)), "nemochonk dec graph first launch");
+}
+
+// ---------------------------------------------------------------- a written token queued ahead of the CPU
+// The card picks the experts (moe_route()), reads the ones in VRAM through a table of their places, and rings for the
+// rest: the CPU adds them up and the card, already at the layer's end or on its way there, takes the sum from pinned
+// memory.  So no launch waits for the CPU, and the whole token is queued by its first layer_head().
+
+void Nemochonk::bell_init() {
+#if !defined(STRATA_USE_HIP)
+    bell_mode_ = env::env_int_atoi_clamped("STRATA_NEMO_BELL", 0, 0, 2);
+    if (bell_mode_ == 0 || h_bell_) return;
+    bell_layers_.clear();
+    const auto off = [&](const char* why) {
+        std::fprintf(stderr, "strata-poly: nemochonk: STRATA_NEMO_BELL is off: %s\n", why);
+        bell_mode_ = 0;
+    };
+    if (split_ || next_ || n_expert_ % 32 != 0 || n_expert_ > 512 || n_used_ > 16) return off("the model's shape");
+    for (int il = lo_; il < std::min(hi_, n_layer_); ++il) {
+        const Block& B = blocks_[(size_t) il];
+        const Layer& L = layers_[(size_t) il];
+        if (B.ffn != Ffn::kMoe) continue;
+        if (!kernels::native_mmvq_ids_supported((int) L.gu_type) || !kernels::native_mmvq_ids_supported((int) L.d_type) ||
+            B.latent_up.type != kTypeQ8_0 || B.latent_up.scale != 1.0f)
+            return off("a layer's formats");
+        bell_layers_.push_back(il);
+    }
+    if (bell_layers_.empty()) return off("no layer has experts");
+    const size_t picks = layers_.size() * (size_t) n_used_, places = layers_.size() * (size_t) n_expert_;
+    h_bell_ = hmalloc(sizeof(nemochonk::DecodeBell), "nemochonk bell");
+    std::memset(h_bell_, 0, sizeof(nemochonk::DecodeBell));
+    h_bell_ids_ = (int32_t*) hmalloc(picks * sizeof(int32_t), "nemochonk bell");
+    h_bell_w_ = (float*) hmalloc(picks * sizeof(float), "nemochonk bell");
+    h_bell_slots_ = (void**) hmalloc(places * sizeof(void*), "nemochonk bell");
+    std::memset(h_bell_slots_, 0, places * sizeof(void*));
+    d_bell_ids_ = (int32_t*) dmalloc((size_t) n_used_ * sizeof(int32_t), "nemochonk bell");
+    d_bell_w_ = (float*) dmalloc((size_t) n_used_ * sizeof(float), "nemochonk bell");
+    d_bell_slots_ = (void**) dmalloc(places * sizeof(void*), "nemochonk bell");
+    d_bell_seq_ = (uint32_t*) dmalloc(2 * sizeof(uint32_t), "nemochonk bell");
+    ck(cudaMemset(d_bell_slots_, 0, places * sizeof(void*)), "nemochonk bell");
+    ck(cudaMemset(d_bell_seq_, 0, 2 * sizeof(uint32_t)), "nemochonk bell");
+    std::fprintf(stderr, "strata-poly: nemochonk: STRATA_NEMO_BELL=%d: written tokens are queued ahead of the CPU\n",
+                 bell_mode_);
+#endif
+}
+
+bool Nemochonk::bell_usable() const {
+    return bell_mode_ != 0 && h_bell_ && !in_halves_ && !eval_abort_ && opt_.graphs && !opt_.dump && !split_ &&
+           !snap_bits_ && !ro_verify_ && bound_ == 0 && nprof().mode == 0 && !basinkv_on();
+}
+
+// One layer's share: what moe_ffn() does on the host for a single row, from the card's picks.
+void Nemochonk::bell_answer(int il) {
+    const Layer& L = layers_[(size_t) il];
+    const int32_t* ids = h_bell_ids_ + (size_t) il * (size_t) n_used_;
+    const float* w = h_bell_w_ + (size_t) il * (size_t) n_used_;
+    dec_cpu_.clear();
+    for (int k = 0; k < n_used_; ++k) {
+        const int e = ids[k];
+        if (e < 0 || e >= n_expert_) throw std::runtime_error("nemochonk bell: a pick is not an expert");
+        if (w[k] == 0.f) continue;
+        const size_t ui = (size_t) il * (size_t) n_expert_ + (size_t) e;
+        if (ui < use_.size()) ++use_[ui];
+        if (n_swap_ > 0 && ui < recent_.size()) recent_[ui] += 1.f;
+        if (L.slot[(size_t) e]) {
+            ++stats_.gpu_experts;
+            continue;
+        }
+        CpuExpert c{};
+        c.gate = c.up = L.exp_gate + (size_t) e * L.gu_stride;
+        c.down = L.exp_down + (size_t) e * L.d_bytes;
+        c.weight = w[k];
+        dec_cpu_.push_back(c);
+        ++stats_.cpu_experts;
+    }
+    nemo_log_routes(il, ids, n_used_);
+    if (!dec_cpu_.empty())
+        strata::poly::cpu_experts(*workers_, dec_cpu_.data(), (int) dec_cpu_.size(), 1, (int) L.gu_type, (int) L.u_type,
+                                  (int) L.d_type, latent_, n_ff_expert_, h_dec_lat_, 16.0f, false, h_dec_cpu_, nullptr,
+                                  nullptr, nullptr, 0.f, 0.f, true);
+}
+
+void Nemochonk::bell_serve_ready() {
+    auto* const bell = (nemochonk::DecodeBell*) h_bell_;
+    while ((int32_t) (bell->passed - bell_seen_) > 0) {
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if (bell_done_ >= bell_layers_.size()) throw std::runtime_error("nemochonk bell: a ring too many");
+        bell_answer(bell_layers_[bell_done_++]);
+        std::atomic_thread_fence(std::memory_order_release);
+        bell->ack = ++bell_seen_;
+    }
+}
+
+// Answers the card until it has passed `layers` of this token's layers with experts.
+void Nemochonk::bell_wait_for(size_t layers) {
+    auto moved = std::chrono::steady_clock::now();
+    size_t done = bell_done_;
+    for (unsigned spins = 0; bell_done_ < layers; ++spins) {
+        bell_serve_ready();
+        if (bell_done_ != done) {
+            done = bell_done_;
+            moved = std::chrono::steady_clock::now();
+            spins = 0;
+            continue;
+        }
+        if ((spins & 4095u) == 0) {   // the query also hands over what the driver still holds back
+            const cudaError_t q = cudaStreamQuery(cs(st_));
+            if (q == cudaSuccess) {
+                bell_serve_ready();
+                if (bell_done_ < layers) throw std::runtime_error("nemochonk bell: the card is done but rang too few times");
+                return;
+            }
+            if (q != cudaErrorNotReady) ck(q, "nemochonk bell");
+            if (std::chrono::steady_clock::now() - moved > std::chrono::seconds(20))
+                throw std::runtime_error("nemochonk bell: no ring in 20 s");
+        }
+        strata_cpu_pause();
+    }
+}
+
+void Nemochonk::bell_head(int il) {
+    Layer& L = layers_[(size_t) il];
+    Block& B = blocks_[(size_t) il];
+    const bool moe = B.ffn == Ffn::kMoe;
+    nemochonk::hc3_pre_norm(r_, fp(B.hc_attn_read), fp(L.attn_norm), moe ? fp(B.hc_moe_read) : nullptr,
+                            moe ? fp(B.ffn_pre_exp_norm) : nullptr, xn_, moe ? shortcut_ : nullptr, xq_, n_embd_, 1,
+                            rms_eps_, st_, moe ? xq_short_ : nullptr);
+    if (!moe) return;
+    bool fused = false;
+    if (L.gate_inp.type == 0 && L.gate_inp.scale == 1.0f && B.latent_down.type == kTypeQ8_0 &&
+        B.latent_down.scale == 1.0f)
+        fused = nemochonk::decode_router_latent(L.gate_inp.p, B.latent_down.p, shortcut_, xq_short_, dec_rl_lat_, n_embd_,
+                                                n_expert_, latent_, st_);
+    if (!fused) {
+        lin(L.gate_inp, shortcut_, dec_rl_lat_, 1);
+        lin(B.latent_down, shortcut_, dec_rl_lat_ + n_expert_, 1, xq_short_);
+    }
+    nemochonk::moe_route(dec_rl_lat_, B.probs_b_dev.p ? fp(B.probs_b_dev) : nullptr, d_bell_ids_, d_bell_w_, 1, n_expert_,
+                         n_used_, kMinWeightSum, w_scale_, w_norm_ ? 1 : 0, st_);
+    nemochonk::bell_ring(d_bell_ids_, d_bell_w_, d_bell_slots_ + (size_t) il * (size_t) n_expert_, n_used_,
+                         dec_rl_lat_ + n_expert_, latent_, h_bell_ids_ + (size_t) il * (size_t) n_used_,
+                         h_bell_w_ + (size_t) il * (size_t) n_used_, h_dec_lat_, (nemochonk::DecodeBell*) h_bell_,
+                         d_bell_seq_, st_);
+    kernels::native_quantize_q8_1(dec_rl_lat_ + n_expert_, xq_lat_, latent_, 1, st_);
+}
+
+void Nemochonk::bell_tail(int il) {
+    Layer& L = layers_[(size_t) il];
+    Block& B = blocks_[(size_t) il];
+    if (B.ffn == Ffn::kNone) {
+        nemochonk::hc3_write(r_, fp(B.hc_attn_mix), fp(B.hc_attn_write), ao_, n_embd_, 1, st_);
+        return;
+    }
+    nemochonk::hc3_write_ffn_norm(r_, fp(B.hc_attn_mix), fp(B.hc_attn_write), ao_, fp(B.hc_ffn_read), fp(L.ffn_norm),
+                                  xn_, xq_, n_embd_, 1, rms_eps_, st_);
+    if (B.ffn == Ffn::kDense) {
+        dense_ffn(B, il, 1);
+        nemochonk::hc3_write(r_, fp(B.hc_ffn_mix), fp(B.hc_ffn_write), fo_, n_embd_, 1, st_);
+        return;
+    }
+    lin(L.sh_up, xn_, h_, 1, xq_);
+    if (float_matrix(L.sh_down.type)) {
+        nemochonk::sqrelu_clamp(h_, h_, n_ff_shexp_, 16.0f, st_);
+        lin(L.sh_down, h_, fo_, 1);
+    } else {
+        nemochonk::sqrelu_q8_1(h_, xq_hid_, n_ff_shexp_, 16.0f, st_);
+        lin(L.sh_down, h_, fo_, 1, xq_hid_);
+    }
+    const void* const* table = d_bell_slots_ + (size_t) il * (size_t) n_expert_;
+    const kernels::MmvqIds up{table, d_bell_ids_, 0, xq_lat_, 0, n_used_, dec_hid_, (size_t) n_ff_expert_};
+    kernels::native_mmvq_ids((int) L.gu_type, up, n_used_, latent_, n_ff_expert_, st_);
+    nemochonk::sqrelu_q8_1(dec_hid_, dec_hid_q8_, n_used_ * n_ff_expert_, 16.0f, st_);
+    const kernels::MmvqIds down{table, d_bell_ids_, L.gu2(), dec_hid_q8_, kernels::native_q8_1_bytes(n_ff_expert_), 1,
+                                dec_out_, (size_t) latent_};
+    kernels::native_mmvq_ids((int) L.d_type, down, n_used_, n_ff_expert_, latent_, st_);
+    nemochonk::bell_take(dec_out_, d_bell_ids_, d_bell_w_, table, n_used_, h_dec_cpu_, (nemochonk::DecodeBell*) h_bell_,
+                         d_bell_seq_, lat_cpu_dev_, latent_, st_);
+    const float none = 0.f;
+    if (!nemochonk::decode_moe_combine_latent_hc3(dec_out_, &none, 0, lat_cpu_dev_, fp(B.routed_norm), B.latent_up.p, r_,
+                                                  fo_, fp(B.hc_ffn_mix), fp(B.hc_ffn_write), xq_lat_, n_embd_, latent_,
+                                                  rms_eps_, st_))
+        throw std::runtime_error("nemochonk bell: the epilogue does not take this shape");
+}
+
+void Nemochonk::bell_token() {
+    if (dec_g_scratch_ != scratch_ || dec_g_state_ != state_) destroy_decode_graphs();
+    // run() has settled the swaps: the places hold for the whole token, and the stream is idle.
+    bool moved = false;
+    for (const int il : bell_layers_) {
+        void** const row = h_bell_slots_ + (size_t) il * (size_t) n_expert_;
+        const auto& slot = layers_[(size_t) il].slot;
+        for (int e = 0; e < n_expert_; ++e) {
+            void* const p = (void*) slot[(size_t) e];
+            if (row[e] != p) {
+                row[e] = p;
+                moved = true;
+            }
+        }
+    }
+    try {
+        if (moved)
+            ck(cudaMemcpyAsync(d_bell_slots_, h_bell_slots_, layers_.size() * (size_t) n_expert_ * sizeof(void*),
+                               cudaMemcpyHostToDevice, cs(st_)), "nemochonk bell places");
+        bell_done_ = 0;
+        size_t queued = 0, part = 0, rings = 0;
+        std::vector<std::function<void()>> work;
+        const auto flush = [&] {
+            if (work.empty()) return;
+            if (part >= bell_g_.size()) bell_g_.resize(part + 1, nullptr);
+            void*& g = bell_g_[part++];
+            if (!g) bell_wait_for(queued);   // a recording may wait for the card, so the card must not wait for us
+            run_or_capture(g, [&] {
+                for (const auto& f : work) f();
+            });
+            work.clear();
+            queued += rings;
+            rings = 0;
+            if (part == 1) (void) cudaStreamQuery(cs(st_));
+            bell_serve_ready();
+        };
+        const int end = std::min(hi_, n_layer_);
+        for (int il = lo_; il < end; ++il) {
+            Block& B = blocks_[(size_t) il];
+            work.push_back([this, il] { bell_head(il); });
+            if (B.ffn == Ffn::kMoe) ++rings;
+            if (B.mixer == Mixer::kGdp) {
+                work.push_back([this, &B, il] { gdp_layer(B, il, 1); });
+            } else {
+                flush();
+                attn_layer(B, il, 1, pos_);
+                bell_serve_ready();
+            }
+            work.push_back([this, il] { bell_tail(il); });
+            if (bell_mode_ == 1) flush();
+        }
+        flush();
+        bell_wait_for(bell_layers_.size());
+    } catch (...) {
+        auto* const bell = (nemochonk::DecodeBell*) h_bell_;
+        bell->abort = 1;
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        (void) cudaStreamSynchronize(cs(st_));
+        bell_seen_ = bell->passed;
+        bell->ack = bell_seen_;
+        bell->abort = 0;
+        bell_open_ = false;
+        throw;
+    }
+}
+#endif
+
 void Nemochonk::layer_head(Layer& L, int il, int n) {
 #if defined(STRATA_GPU_METAL)
     metal_layer_head(L, il, n);
@@ -1698,6 +2003,14 @@ void Nemochonk::layer_head(Layer& L, int il, int n) {
         nemo_prof_add(slot, t1 - t0);
         t0 = t1;
     };
+    if (il == lo_) {
+        bell_open_ = n == 1 && bell_usable();
+        if (bell_open_) bell_token();
+    }
+    if (bell_open_) {
+        if (il + 1 >= std::min(hi_, n_layer_)) bell_open_ = false;
+        return;
+    }
     Block& B = blocks_[(size_t) il];
     decode_shared_done_ = false;
     static const bool dec_graphs_on =
@@ -1710,55 +2023,6 @@ void Nemochonk::layer_head(Layer& L, int il, int n) {
         if (dec_g_scratch_ != scratch_ || dec_g_state_ != state_) destroy_decode_graphs();
         if (dec_g_.size() < blocks_.size()) dec_g_.assign(blocks_.size(), nullptr);
     }
-    auto run_or_capture = [&](void*& slot, auto&& fn) {
-        if (slot) {
-            ck(cudaGraphLaunch((cudaGraphExec_t) slot, cs(st_)), "nemochonk dec graph launch");
-            return;
-        }
-        cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
-        if (cudaStreamIsCapturing(cs(st_), &cap) == cudaSuccess && cap != cudaStreamCaptureStatusNone) {
-            fn();
-            return;
-        }
-        cudaGraph_t g = nullptr;
-        cudaError_t ee = cudaSuccess;
-        bool begin_ok = false;
-        {
-            const auto swap_cap_lk = quiesce_swaps_for_capture();
-            begin_ok = (cudaStreamBeginCapture(cs(st_), cudaStreamCaptureModeThreadLocal) == cudaSuccess);
-            if (begin_ok) {
-                try {
-                    fn();
-                } catch (...) {
-                    if (cudaStreamEndCapture(cs(st_), &g) == cudaSuccess && g) (void) cudaGraphDestroy(g);
-                    (void) cudaGetLastError();
-                    throw;
-                }
-                ee = cudaStreamEndCapture(cs(st_), &g);
-            }
-        }
-        if (!begin_ok || ee != cudaSuccess || !g) {
-            if (g) (void) cudaGraphDestroy(g);
-            (void) cudaGetLastError();
-            dec_g_failed_ = true;
-            fn();
-            return;
-        }
-        cudaGraphExec_t exec = nullptr;
-        const cudaError_t ie = cudaGraphInstantiateWithFlags(&exec, g, 0);
-        (void) cudaGraphDestroy(g);
-        if (ie != cudaSuccess || !exec) {
-            (void) cudaGetLastError();
-            dec_g_failed_ = true;
-            fn();
-            return;
-        }
-        slot = (void*) exec;
-        dec_g_scratch_ = scratch_;
-        dec_g_state_ = state_;
-        ck(cudaGraphLaunch(exec, cs(st_)), "nemochonk dec graph first launch");
-    };
-
     // Whole-layer CUDA Graph for dense/none GDP layers (n == 1): 11-12 WDDM kernel launches -> 1 graph launch.
     if (use_dec_graph && B.ffn != Ffn::kMoe) {
         run_or_capture(dec_g_[(size_t) il], [&]() {

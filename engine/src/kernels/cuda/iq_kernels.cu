@@ -5869,6 +5869,7 @@ __global__ void __launch_bounds__(128) mmvq_slots_kernel(S slots, size_t row_byt
     if (row >= n_out) return;
     const int lane = threadIdx.x;
     const SlotPtrs at = slot_ptrs(slots, int(blockIdx.y));
+    if (!at.w) return;
     const uint8_t* wr = (const uint8_t*) at.w + (size_t) row * row_bytes;
     const float s = row_dot<TY>(wr, (const block_q8_1*) at.x, n_in / Fmt<TY>::qk, lane);
     if (lane == 0) at.y[row] = s;
@@ -5960,6 +5961,7 @@ __global__ void __launch_bounds__(128) mmvq_slots_iq3_kernel(S slots, size_t row
     const int row0 = (blockIdx.x * 4 + threadIdx.y) * R;
     if (row0 >= n_out) return;
     const SlotPtrs at = slot_ptrs(slots, int(blockIdx.y));
+    if (!at.w) return;
     const int lane = threadIdx.x, C = (n_in / 256) * 8, rows = min(R, n_out - row0);
     const uint8_t* w = (const uint8_t*) at.w + (size_t) row0 * row_bytes;
     const block_q8_1* x = (const block_q8_1*) at.x;
@@ -5999,6 +6001,7 @@ __global__ void __launch_bounds__(128) mmvq_slots_staged_kernel(S slots, size_t 
     STRATA_SHARED_ALIGN16_U32(s_grid_buf, IqGridWords<TY, true>::value);
     const uint32_t* s_grid = stage_iq_grid<TY, true>(s_grid_buf, threadIdx.y * 32 + threadIdx.x, 128);
     const SlotPtrs at = slot_ptrs(slots, int(blockIdx.y));
+    if (!at.w) return;
     const int lane = threadIdx.x, nb = n_in / Fmt<TY>::qk;
     const int off[1] = {0};
     for (int r = 0; r < kLaneRows; ++r) {
@@ -6052,6 +6055,7 @@ __global__ void __launch_bounds__(128) mmvq_slots_nvfp4_kernel(S slots, size_t r
     const int row0 = (int(blockIdx.x) * 4 + int(threadIdx.y)) * R;
     if (row0 >= n_out) return;
     const SlotPtrs at = slot_ptrs(slots, int(blockIdx.y));
+    if (!at.w) return;
     const int lane = int(threadIdx.x), C = (n_in / 64) * 2, rows = min(R, n_out - row0);
     const uint8_t* w = (const uint8_t*) at.w + (size_t) row0 * row_bytes;
     const block_q8_1* x = (const block_q8_1*) at.x;

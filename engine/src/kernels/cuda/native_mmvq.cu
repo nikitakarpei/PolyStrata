@@ -2000,6 +2000,7 @@ template<typename F, int ROWS, typename S>
 __launch_bounds__(WARPS * WARP, (ROWS <= 2 ? 4 : 1))
 __global__ void native_mmvq_slots_kernel(S slots, int n_in, int n_out) {
     const SlotPtrs at = slot_ptrs(slots, int(blockIdx.y));
+    if (!at.w) return;
     const auto* w = static_cast<const typename F::Block*>(at.w);
     const auto* x = static_cast<const Q81Block*>(at.x);
     float* y = at.y;
@@ -2047,6 +2048,7 @@ __global__ void native_mmvq_slots_warp_kernel(S slots, int n_in, int n_out) {
     // the row, so a group adds those zeros and sums its own lanes - the same bits again
     constexpr int L = WARP / G;
     const SlotPtrs at = slot_ptrs(slots, int(blockIdx.y));
+    if (!at.w) return;
     const auto* w = static_cast<const typename F::Block*>(at.w);
     const auto* x = static_cast<const Q81Block*>(at.x);
     float* y = at.y;

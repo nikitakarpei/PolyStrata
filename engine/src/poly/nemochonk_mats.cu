@@ -401,7 +401,7 @@ __global__ void tab_fill_kernel() {
 }
 
 constexpr int kTabTypes = 5, kTabStep = 1024 + 128;   // bytes of 32 input groups: their codes, then their scales
-constexpr int kTabShared = 100 * 1024;
+constexpr int kTabShared = 99 * 1024;   // the most a block may have on compute capability 8.6
 __host__ __device__ constexpr int tab_slot(int t) { return t == 21 ? 0 : t == 18 ? 1 : t == 22 ? 2 : t == 17 ? 3 : t == 16 ? 4 : -1; }
 
 struct Tabled {

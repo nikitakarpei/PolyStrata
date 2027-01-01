@@ -254,7 +254,12 @@ void run_tab(const char* name, const std::vector<Case>& cs, bool down = false) {
     std::printf("\n"), std::fflush(stdout);
 }
 void tab() {
-    if (!tabled_ready()) { std::puts("tab: not on this card FAILED"), ++bad; return; }
+    if (!tabled_ready()) {
+        int most = 0;
+        cudaDeviceGetAttribute(&most, cudaDevAttrMaxSharedMemoryPerBlockOptin, 0);
+        std::printf("tab: not on this card, a block may have %d bytes of shared memory FAILED\n", most), ++bad;
+        return;
+    }
     const std::vector<Case> two{{30, 3072, 24, 1}, {30, 3072, 72, 1}};
     const auto mixer = [&](const char* name, int k, int v, int q, int g) {
         auto c = two;

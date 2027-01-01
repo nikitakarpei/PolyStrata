@@ -209,11 +209,74 @@ void run_lean(const char* name, const std::vector<Case>& cs, std::vector<std::ar
     }
     std::printf("\n");
 }
+// tabled() against the quickest of mats(), with the inputs as the engine has them: one for all matrices, and one an
+// expert for the way down.
+void run_tab(const char* name, const std::vector<Case>& cs, bool down = false) {
+    rng.seed(11);
+    auto js = jobs(cs, down);
+    for (size_t i = 0; i < js.size(); ++i) {
+        for (size_t k = 0; k < i; ++k)
+            if (js[k].count == 1 && js[i].count == 1 && js[k].n_in == js[i].n_in && (js[k].type == 30) == (js[i].type == 30)) js[i].x = js[k].x;
+        if (down && js[i].count > 1) {
+            const size_t one_x = (size_t) js[i].n_in / 32 * sizeof(block_q8_1);
+            uint8_t* x = dev(std::vector<uint8_t>(one_x * js[i].count));
+            for (int e = 0; e < js[i].count; ++e) cudaMemcpy(x + e * one_x, column(js[i].n_in, false, true), one_x, cudaMemcpyDeviceToDevice);
+            js[i].x = x, js[i].x_stride = one_x, js[i].x_every = 1;
+        }
+    }
+    std::vector<std::vector<float>> want;
+    double mb = 0;
+    for (const auto& j : js) {
+        one(j), want.push_back(host(j.y, (size_t) j.n_out * j.count));
+        mb += (double) j.n_out * (j.count > 4 ? j.count - 1 : j.count) * (j.type == 30 ? j.n_in * 2. : row_bytes(j.type) * (j.n_in / 256.)) / 1e6;
+    }
+    float today = 1e9f;
+    for (const auto& [rows, staged] : {std::pair{1, false}, {2, true}, {4, true}})
+        today = std::min(today, timed([&, rows = rows, staged = staged] { mats(js.data(), (int) js.size(), rows, staged, nullptr); }));
+    std::printf("tab %-16s %4.1f to read | today %4.1f", name, mb / .912, today);
+    for (const int warps : {16, 32}) {
+        for (auto& j : js) cudaMemset(j.y, 0, (size_t) j.n_out * j.count * 4);
+        for (auto& j : js)
+            if (j.count > 4) {
+                std::vector<float> keep(j.n_out, -7.f);
+                cudaMemcpy(j.y + 4 * j.y_stride, keep.data(), keep.size() * 4, cudaMemcpyHostToDevice);
+            }
+        const auto go = [&] { return tabled(js.data(), (int) js.size(), warps, nullptr); };
+        size_t diff = !go();
+        for (size_t i = 0; i < js.size(); ++i) {
+            const auto got = host(js[i].y, want[i].size());
+            for (size_t k = 0; k < got.size(); ++k) diff += std::memcmp(&got[k], &want[i][k], 4) != 0;
+        }
+        bad += diff != 0;
+        std::printf(" | %d warps %4.1f", warps, timed([&] { go(); }));
+        if (diff) std::printf(" FAIL %zu", diff);
+    }
+    std::printf("\n"), std::fflush(stdout);
+}
+void tab() {
+    if (!tabled_ready()) { std::puts("tab: not on this card FAILED"), ++bad; return; }
+    const std::vector<Case> two{{30, 3072, 24, 1}, {30, 3072, 72, 1}};
+    const auto mixer = [&](const char* name, int k, int v, int q, int g) {
+        auto c = two;
+        c.push_back({k, 3072, 9216, 1}), c.push_back({v, 3072, 4608, 1}), c.push_back({q, 3072, 3072, 1}), c.push_back({g, 3072, 1536, 1});
+        run_tab(name, c);
+    };
+    mixer("mixer 37", 21, 21, 21, 21), mixer("mixer 18", 21, 21, 23, 21), mixer("mixer 4", 22, 18, 18, 16), mixer("mixer all", 18, 21, 17, 22);
+    run_tab("ups 19", {{18, 768, 4096, 10}, {23, 3072, 4096, 1}}), run_tab("ups 29", {{22, 768, 4096, 10}, {21, 3072, 4096, 1}});
+    run_tab("ups 3S", {{21, 768, 4096, 10}, {18, 3072, 4096, 1}}), run_tab("ups 2XS", {{17, 768, 4096, 10}, {12, 3072, 4096, 1}});
+    run_tab("ups 1M", {{29, 768, 4096, 10}, {21, 3072, 4096, 1}}), run_tab("ups 2XXS", {{16, 768, 4096, 10}, {22, 3072, 4096, 1}});
+    run_tab("downs 19", {{22, 4096, 768, 10}, {23, 4096, 3072, 1}}, true), run_tab("downs 33", {{16, 4096, 768, 10}, {21, 4096, 3072, 1}}, true);
+    run_tab("downs 2XS", {{17, 4096, 768, 10}, {21, 4096, 3072, 1}}, true), run_tab("downs most", {{18, 4096, 768, 10}, {21, 4096, 3072, 1}}, true);
+    for (const int t : {21, 23, 18, 22}) run_tab(("mixer out " + std::to_string(t)).c_str(), {{t, 1536, 3072, 1}});
+    run_tab("odd rows", {{21, 3072, 13, 1}, {18, 768, 7, 10}, {22, 1536, 5, 1}, {30, 3072, 5, 1}, {16, 4096, 3, 1}});
+}
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
     int n = 0;
     if (cudaGetDeviceCount(&n) != cudaSuccess || n < 1) return std::puts("SKIP (no GPU)"), 77;
+    std::puts("tab: us, best of mats() and tabled()"), tab();
+    if (argc > 1 && std::string(argv[1]) == "tab") return std::puts(bad ? "FAILED" : "PASSED"), bad != 0;
     std::puts("lean: us by rows a warp: first matrix/others/BF16");
     const std::vector<std::array<int, 3>> up{{16, 4, 4}, {16, 8, 4}, {16, 16, 4}, {32, 8, 4}}, down{{4, 4, 4}, {8, 4, 4}, {8, 8, 4}, {12, 4, 4}},
         mix{{4, 4, 4}, {8, 8, 4}, {12, 12, 4}, {8, 8, 8}};

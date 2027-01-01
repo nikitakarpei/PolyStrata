@@ -160,8 +160,6 @@ struct DecodeMat {
 };
 // STRATA_NEMO_MATS: one launch for 1 a mixer's input matrices, 2 the shared expert's and the card's experts', up and down
 const int mats_on = env::env_int_atoi_clamped("STRATA_NEMO_MATS", 0, 0, 3);
-const int mats_rows = env::env_int_atoi_clamped("STRATA_NEMO_MATS_ROWS", 4, 1, 8);
-const int mats_how = env::env_int_atoi_clamped("STRATA_NEMO_MATS_HOW", 2, 0, 3);   // 1 staged, 2 held
 
 // One decode row's matrices of one input in one launch: xq for the quantized ones, x for BF16.
 bool decode_mats(const DecodeMat* mats, int count, const float* x, const void* xq, void* stream) {
@@ -174,7 +172,7 @@ bool decode_mats(const DecodeMat* mats, int count, const float* x, const void* x
         j.type = (int) w->type, j.n_in = w->n_in, j.n_out = w->n_out, j.count = j.x_every = 1;
         j.w = w->p, j.x = w->type == kTypeBF16 ? (const void*) x : xq, j.y = mats[i].y;
     }
-    nemochonk::mats(jobs, count, mats_rows, mats_how & 1, mats_how & 2, stream);
+    nemochonk::mats(jobs, count, 1, false, stream);
     return true;
 }
 
@@ -2083,7 +2081,7 @@ void Nemochonk::bell_tail(int il) {
             {(int) L.sh_up.type, n_embd_, n_ff_shexp_, 1, L.sh_up.p, nullptr, nullptr, 0, xq_, 0, 1,
              dec_hid_ + (size_t) n_used_ * (size_t) n_ff_expert_, 0}};
         for (const int m : {16, 17, 3}) bell_mark(il, m);
-        nemochonk::mats(ups, 2, mats_rows, mats_how & 1, mats_how & 2, st_);
+        nemochonk::mats(ups, 2, 4, true, st_);
         bell_mark(il, 18);
         nemochonk::sqrelu_q8_1(dec_hid_, dec_hid_q8_, (n_used_ + 1) * n_ff_expert_, 16.0f, st_);
         bell_mark(il, 19);
@@ -2092,7 +2090,7 @@ void Nemochonk::bell_tail(int il) {
              dec_out_, (size_t) latent_},
             {(int) L.sh_down.type, n_ff_shexp_, n_embd_, 1, L.sh_down.p, nullptr, nullptr, 0,
              (const uint8_t*) dec_hid_q8_ + (size_t) n_used_ * hid_q8, 0, 1, fo_, 0}};
-        nemochonk::mats(downs, 2, mats_rows, mats_how & 1, mats_how & 2, st_);
+        nemochonk::mats(downs, 2, 2, true, st_);
     } else {
     lin(L.sh_up, xn_, h_, 1, xq_);
     bell_mark(il, 16);
@@ -2479,7 +2477,8 @@ void Nemochonk::gdp_layer(Block& B, int il, int n) {
         {&B.wq, gdp_q_}, {&B.wk, gdp_k_}, {&B.wv, gdp_v_},
         {&B.wg, gdp_gate_}, {&B.alpha, gdp_alpha_}, {&B.beta, gdp_beta_},
     };
-    if (!(n == 1 && !snap_bits_ && (mats_on & 1) && decode_mats(proj, 6, xn_, xq_, st_)) &&
+    const DecodeMat one[6] = {proj[4], proj[5], proj[1], proj[2], proj[0], proj[3]};   // the few long rows first
+    if (!(n == 1 && !snap_bits_ && (mats_on & 1) && decode_mats(one, 6, xn_, xq_, st_)) &&
         !decode_q8_many(n_embd_, n, proj, 6, xq_, st_)) {
         lin(B.wq, xn_, gdp_q_, n, xq_);
         lin(B.wk, xn_, gdp_k_, n, xq_);

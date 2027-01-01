@@ -37,7 +37,7 @@ void one(const MatsJob& j) {
                        else mmvq_kernel<T><<<grid, block>>>((const uint8_t*) j.w, rb, (const block_q8_1*) j.x, j.y, j.n_in, j.n_out, 1); break;
         ONE(12) ONE(16) ONE(17) ONE(18) ONE(21) ONE(22) ONE(23) ONE(29)
 #undef ONE
-        default: mats(&j, 1, 1, false, false, nullptr);
+        default: mats(&j, 1, 1, false, nullptr);
     }
 }
 }  // namespace
@@ -153,8 +153,7 @@ void run(const char* name, const std::vector<Case>& cs) {
         mb += (double) j.n_out * (j.count > 4 ? j.count - 1 : j.count) * (j.type == 30 ? j.n_in * 2. : row_bytes(j.type) * (j.n_in / 256.)) / 1e6;
     }
     std::printf("%-18s %4.1f us to read | now %4.1f", name, mb / .912, timed([&] { for (auto& j : js) one(j); }));
-    const struct { int rows; bool staged, held; const char* name; } ways[] = {{1, false, false, "1"}, {2, true, false, "2s"}, {4, true, false, "4s"},
-        {2, false, true, "2h"}, {4, false, true, "4h"}, {8, false, true, "8h"}, {4, true, true, "4sh"}, {8, true, true, "8sh"}};
+    const struct { int rows; bool staged; const char* name; } ways[] = {{1, false, "1"}, {2, false, "2"}, {4, false, "4"}, {2, true, "2s"}, {4, true, "4s"}, {8, true, "8s"}};
     for (const auto& way : ways) {
         for (auto& j : js) cudaMemset(j.y, 0, (size_t) j.n_out * j.count * 4);
         for (size_t i = 0; i < js.size(); ++i)
@@ -162,7 +161,7 @@ void run(const char* name, const std::vector<Case>& cs) {
                 std::vector<float> keep(js[i].n_out, -7.f);
                 cudaMemcpy(js[i].y + 4 * js[i].y_stride, keep.data(), keep.size() * 4, cudaMemcpyHostToDevice);
             }
-        const auto go = [&] { mats(js.data(), (int) js.size(), way.rows, way.staged, way.held, nullptr); };
+        const auto go = [&] { mats(js.data(), (int) js.size(), way.rows, way.staged, nullptr); };
         go();
         size_t diff = 0, odd = 0;
         for (size_t i = 0; i < js.size(); ++i) {
@@ -186,8 +185,11 @@ int main() {
     run("short rows", {{21, 3072, 13, 1}, {18, 768, 7, 10}, {30, 3072, 5, 1}});
     run("BF16 alpha, beta", {{30, 3072, 24, 1}, {30, 3072, 72, 1}});
     run("mixer 37", {{21, 3072, 3072, 1}, {21, 3072, 9216, 1}, {21, 3072, 4608, 1}, {21, 3072, 1536, 1}, {30, 3072, 24, 1}, {30, 3072, 72, 1}});
+    run("BF16 first 37"  , {{30, 3072, 24, 1}, {30, 3072, 72, 1}, {21, 3072, 3072, 1}, {21, 3072, 9216, 1}, {21, 3072, 4608, 1}, {21, 3072, 1536, 1}});
     run("mixer 18", {{23, 3072, 3072, 1}, {21, 3072, 9216, 1}, {21, 3072, 4608, 1}, {21, 3072, 1536, 1}, {30, 3072, 24, 1}, {30, 3072, 72, 1}});
+    run("BF16 first 18"  , {{30, 3072, 24, 1}, {30, 3072, 72, 1}, {23, 3072, 3072, 1}, {21, 3072, 9216, 1}, {21, 3072, 4608, 1}, {21, 3072, 1536, 1}});
     run("mixer 4", {{18, 3072, 3072, 1}, {22, 3072, 9216, 1}, {18, 3072, 4608, 1}, {16, 3072, 1536, 1}, {30, 3072, 24, 1}, {30, 3072, 72, 1}});
+    run("BF16 first 4"  , {{30, 3072, 24, 1}, {30, 3072, 72, 1}, {18, 3072, 3072, 1}, {22, 3072, 9216, 1}, {18, 3072, 4608, 1}, {16, 3072, 1536, 1}});
     run("ups 19", {{23, 3072, 4096, 1}, {18, 768, 4096, 10}});
     run("ups 29", {{21, 3072, 4096, 1}, {22, 768, 4096, 10}});
     run("downs 19", {{23, 4096, 3072, 1}, {22, 4096, 768, 10}});

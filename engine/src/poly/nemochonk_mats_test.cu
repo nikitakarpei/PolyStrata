@@ -4,6 +4,7 @@
 
 #include "nemochonk_mats.hpp"
 
+#include <array>
 #include <chrono>
 #include <functional>
 #include <random>
@@ -173,30 +174,32 @@ void run(const char* name, const std::vector<Case>& cs) {
     }
     std::printf("\n");
 }
-void run_lean(const char* name, const std::vector<Case>& cs) {
+// The quantized matrices of `a` and then `b` rows a warp, by the first and the other quantized jobs; BF16 ones of `f`.
+void run_lean(const char* name, const std::vector<Case>& cs, std::vector<std::array<int, 3>> ways) {
     auto js = jobs(cs);
     std::vector<std::vector<float>> want;
     for (const auto& j : js) one(j), want.push_back(host(j.y, (size_t) j.n_out * j.count));
-    std::printf("%-14s today %4.1f", name, std::min(timed([&] { mats(js.data(), (int) js.size(), 4, true, nullptr); }),
-                                                    timed([&] { mats(js.data(), (int) js.size(), 2, true, nullptr); })));
-    for (const int rows : {4, 8, 16}) {
-        std::printf(" | %2d:", rows);
-        for (const int how : {0, 1, 2, 4, 7}) {
-            for (auto& j : js) cudaMemset(j.y, 0, (size_t) j.n_out * j.count * 4);
-            for (auto& j : js)
-                if (j.count > 4) {
-                    std::vector<float> keep(j.n_out, -7.f);
-                    cudaMemcpy(j.y + 4 * j.y_stride, keep.data(), keep.size() * 4, cudaMemcpyHostToDevice);
-                }
-            const auto go = [&] { return lean(js.data(), (int) js.size(), rows, how, nullptr); };
-            size_t diff = !go();
-            for (size_t i = 0; i < js.size(); ++i) {
-                const auto got = host(js[i].y, want[i].size());
-                for (size_t k = 0; k < got.size(); ++k) diff += std::memcmp(&got[k], &want[i][k], 4) != 0;
+    float today = 1e9f;
+    for (const auto& [rows, staged] : {std::pair{1, false}, {2, true}, {4, true}})
+        today = std::min(today, timed([&, rows = rows, staged = staged] { mats(js.data(), (int) js.size(), rows, staged, nullptr); }));
+    std::printf("%-14s today %4.1f", name, today);
+    for (const auto& [a, b, f] : ways) {
+        int rows[kMatsJobs], seen = 0;
+        for (size_t i = 0; i < js.size(); ++i) rows[i] = js[i].type == 30 ? f : seen++ ? b : a;
+        for (auto& j : js) cudaMemset(j.y, 0, (size_t) j.n_out * j.count * 4);
+        for (auto& j : js)
+            if (j.count > 4) {
+                std::vector<float> keep(j.n_out, -7.f);
+                cudaMemcpy(j.y + 4 * j.y_stride, keep.data(), keep.size() * 4, cudaMemcpyHostToDevice);
             }
-            bad += diff != 0;
-            std::printf(" %4.1f%s", timed([&] { go(); }), diff ? " FAIL" : "");
+        const auto go = [&] { return lean(js.data(), (int) js.size(), rows, nullptr); };
+        size_t diff = !go();
+        for (size_t i = 0; i < js.size(); ++i) {
+            const auto got = host(js[i].y, want[i].size());
+            for (size_t k = 0; k < got.size(); ++k) diff += std::memcmp(&got[k], &want[i][k], 4) != 0;
         }
+        bad += diff != 0;
+        std::printf(" | %d/%d/%d %4.1f%s", a, b, f, timed([&] { go(); }), diff ? " FAIL" : "");
     }
     std::printf("\n");
 }
@@ -205,14 +208,19 @@ void run_lean(const char* name, const std::vector<Case>& cs) {
 int main() {
     int n = 0;
     if (cudaGetDeviceCount(&n) != cudaSuccess || n < 1) return std::puts("SKIP (no GPU)"), 77;
-    std::puts("lean: us for how 0 (nothing), 1 (signs), 2 (x kept), 4 (sums shared), 7 (all), by rows a warp");
+    std::puts("lean: us by rows a warp: first matrix/others/BF16");
+    const std::vector<std::array<int, 3>> up{{16, 4, 4}, {16, 8, 4}, {16, 16, 4}, {32, 8, 4}}, down{{4, 4, 4}, {8, 4, 4}, {8, 8, 4}, {12, 4, 4}},
+        mix{{4, 4, 4}, {8, 8, 4}, {12, 12, 4}, {8, 8, 8}};
     for (const int t : {16, 17, 22, 18, 21, 23, 29, 12}) {
-        run_lean(("lean up " + std::to_string(t)).c_str(), {{t, 768, 4096, 10}});
-        run_lean(("lean down " + std::to_string(t)).c_str(), {{t, 4096, 768, 10}});
+        run_lean(("lean up " + std::to_string(t)).c_str(), {{t, 768, 4096, 10}}, up);
+        run_lean(("lean down " + std::to_string(t)).c_str(), {{t, 4096, 768, 10}}, down);
     }
-    run_lean("lean ups 19", {{23, 3072, 4096, 1}, {18, 768, 4096, 10}}), run_lean("lean ups 29", {{21, 3072, 4096, 1}, {22, 768, 4096, 10}});
-    run_lean("lean downs 19", {{23, 4096, 3072, 1}, {22, 4096, 768, 10}}), run_lean("lean downs 33", {{21, 4096, 3072, 1}, {16, 4096, 768, 10}});
-    run_lean("lean odd rows", {{21, 3072, 13, 1}, {18, 768, 7, 10}});
+    run_lean("lean ups 19", {{18, 768, 4096, 10}, {23, 3072, 4096, 1}}, up), run_lean("lean ups 29", {{22, 768, 4096, 10}, {21, 3072, 4096, 1}}, up);
+    run_lean("lean downs 19", {{22, 4096, 768, 10}, {23, 4096, 3072, 1}}, down), run_lean("lean downs 33", {{16, 4096, 768, 10}, {21, 4096, 3072, 1}}, down);
+    run_lean("lean odd rows", {{21, 3072, 13, 1}, {18, 768, 7, 10}, {30, 3072, 5, 1}}, mix);
+    run_lean("lean mixer 37", {{30, 3072, 24, 1}, {30, 3072, 72, 1}, {21, 3072, 3072, 1}, {21, 3072, 9216, 1}, {21, 3072, 4608, 1}, {21, 3072, 1536, 1}}, mix);
+    run_lean("lean mixer 18", {{30, 3072, 24, 1}, {30, 3072, 72, 1}, {23, 3072, 3072, 1}, {21, 3072, 9216, 1}, {21, 3072, 4608, 1}, {21, 3072, 1536, 1}}, mix);
+    run_lean("lean mixer 4", {{30, 3072, 24, 1}, {30, 3072, 72, 1}, {18, 3072, 3072, 1}, {22, 3072, 9216, 1}, {18, 3072, 4608, 1}, {16, 3072, 1536, 1}}, mix);
     const std::pair<int, const char*> types[] = {{16, "IQ2_XXS"}, {17, "IQ2_XS"}, {22, "IQ2_S"}, {18, "IQ3_XXS"}, {21, "IQ3_S"}, {23, "IQ4_XS"}, {29, "IQ1_M"}, {12, "Q4_K"}};
     for (auto& [t, s] : types) run((std::string(s) + " 3072x9216").c_str(), {{t, 3072, 9216, 1}});
     for (auto& [t, s] : types) run((std::string(s) + " up x10").c_str(), {{t, 768, 4096, 10}});

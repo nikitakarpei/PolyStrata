@@ -52,6 +52,10 @@ void cpu_nemo_dot_iq1_s_rows(int n, int rows, float* s, const void* w, const voi
 void cpu_nemo_sqrelu(int span, const float* us, float up_scale, float limit, float* dst) noexcept;
 
 namespace detail {
+/// AVX-512 VNNI+VBMI version of cpu_nemo_dot_x4 for IQ2_XXS (16), IQ2_XS (17) and IQ2_S (22), with the same bits.
+/// False, with nothing written, for other types. Call only when cpu_iq8_has_avx512vnni().
+bool cpu_iq2_dot_x4_avx512(int type, int n, float* out4, const void* w_base, size_t row_bytes,
+                            const void* act, const ActSparseMask* mask) noexcept;
 void cpu_nemo_dot_x4_avx2(int type, int n, float* out4, const void* w_base, size_t row_bytes,
                           const void* act, const ActSparseMask* mask) noexcept;
 void cpu_nemo_dot_1_sparse_avx2(int type, int n, float* out1, const void* w_row,

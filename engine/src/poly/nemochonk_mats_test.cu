@@ -324,7 +324,7 @@ void router() {
     double e[2] = {}, t[2] = {};
     int moved = 0;
     for (int r = 0; r < some; ++r) {
-        std::vector<std::pair<double, int>> want, got;
+        std::vector<double> want(512), got(512);
         for (int o = 0; o < 512 + 768; ++o) {
             double s = 0;
             for (int i = 0; i < n_in; ++i) {
@@ -335,10 +335,13 @@ void router() {
             }
             const double g = o < 512 ? a[(size_t) r * 512 + o] : b[(size_t) r * 768 + o - 512];
             e[o >= 512] += (g - s) * (g - s), t[o >= 512] += s * s;
-            if (o < 512) want.push_back({-s, o}), got.push_back({-g, o});
+            if (o < 512) want[o] = s, got[o] = g;
         }
-        std::sort(want.begin(), want.end()), std::sort(got.begin(), got.end());
-        for (int k = 0; k < 10; ++k) moved += std::none_of(want.begin(), want.begin() + 10, [&](const auto& w) { return w.second == got[k].second; });
+        for (int o = 0; o < 512; ++o) {
+            int a_before = 0, b_before = 0;
+            for (int k = 0; k < 512; ++k) a_before += want[k] > want[o], b_before += got[k] > got[o];
+            moved += b_before < 10 && a_before >= 10;
+        }
     }
     const double far = std::sqrt(e[0] / t[0]), lat = std::sqrt(e[1] / t[1]);
     const bool fine = took && far < 0.01 && lat < 0.01;

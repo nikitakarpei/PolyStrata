@@ -2131,6 +2131,10 @@ struct IqGridWords {
 #define STRATA_SHARED_ALIGN16(T, name, ...) __shared__ alignas(16) T name[__VA_ARGS__]
 #endif
 #define STRATA_SHARED_ALIGN16_U32(name, ...) STRATA_SHARED_ALIGN16(uint32_t, name, __VA_ARGS__)
+#if defined(STRATA_IQ_FORMATS_ONLY)   // poly/nemochonk_mats.cu takes the formats above
+}  // namespace
+}  // namespace strata::kernels
+#else
 template<int TY, int NC, bool STAGE_GRID = kStageIqGrid<TY>, bool EXACT_N = false>
 __global__ void __launch_bounds__(128) mmvq_multi_kernel(const uint8_t* __restrict__ w, size_t row_bytes,
                                                          const block_q8_1* __restrict__ x, float* __restrict__ y,
@@ -9034,3 +9038,4 @@ bool gemm_iq_i8_grouped(int, const void*, size_t, int, int, const void*, int64_t
 }
 }  // namespace strata::kernels
 #endif
+#endif  // STRATA_IQ_FORMATS_ONLY

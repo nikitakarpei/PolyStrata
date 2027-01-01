@@ -1,0 +1,30 @@
+// src/poly/nemochonk_mats.hpp - NemoChonk's matrices of one decode step in one launch, whatever their formats.
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+
+namespace strata::poly::nemochonk {
+
+/// y = W x for `count` matrices of one type and shape.  One matrix: w.  Experts: table[ids[j]] + offset (null: left
+/// out), each with the column x + j / x_every * x_stride and the output y + j * y_stride.
+struct MatsJob {
+    int type, n_in, n_out, count;
+    const void* w;
+    const void* const* table;
+    const int32_t* ids;
+    size_t offset;
+    const void* x;   ///< q8_1 blocks; for BF16, floats
+    size_t x_stride;
+    int x_every;
+    float* y;
+    size_t y_stride;
+};
+constexpr int kMatsJobs = 8;
+
+bool mats_type(int type);
+/// The jobs in one launch, `rows` (1, 2, 4 or 8) rows a warp; from two on the codebooks are read from shared memory.
+/// The bits of iq_mmvq() for the quantized types.
+void mats(const MatsJob* jobs, int n, int rows, void* stream);
+
+}  // namespace strata::poly::nemochonk

@@ -968,7 +968,8 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
                                          src/poly/dflash2_poly.cu src/poly/dflash2_poly_nvfp4.cu
                                          src/poly/kernels.cu $<TARGET_OBJECTS:strata_poly_muse_kernels_obj>
                                          src/poly/kernels_dsv4.cu src/poly/wide_mmvq.cu
-                                         src/poly/nemochonk_kernels.cu src/poly/nemochonk_attn1.cu)
+                                         src/poly/nemochonk_kernels.cu src/poly/nemochonk_attn1.cu
+                                         src/poly/nemochonk_mats.cu)
   if(STRATA_ENABLE_CUDA)
     target_sources(strata_poly_kernels PRIVATE $<TARGET_OBJECTS:strata_poly_fp8_mxfp8_obj>
                                                $<TARGET_OBJECTS:strata_poly_prefill_nvfp4_obj>

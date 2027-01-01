@@ -11,6 +11,7 @@
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
 #include "dflash2_poly.hpp"
 #include "nemochonk_attn1.hpp"
+#include "nemochonk_mats.hpp"
 #include "nemochonk_kernels.hpp"
 #include "qwen4_kernels.hpp"
 #include "qwen4_lm_head_sm120.hpp"
@@ -157,6 +158,25 @@ struct DecodeMat {
     const Dev* w;
     float* y;
 };
+// STRATA_NEMO_MATS: one launch for 1 a mixer's input matrices, 2 the shared expert's and the card's experts', up and down
+const int mats_on = env::env_int_atoi_clamped("STRATA_NEMO_MATS", 0, 0, 3);
+const int mats_rows = env::env_int_atoi_clamped("STRATA_NEMO_MATS_ROWS", 4, 1, 8);
+
+// One decode row's matrices of one input in one launch: xq for the quantized ones, x for BF16.
+bool decode_mats(const DecodeMat* mats, int count, const float* x, const void* xq, void* stream) {
+    nemochonk::MatsJob jobs[nemochonk::kMatsJobs] = {};
+    if (count > nemochonk::kMatsJobs || !xq) return false;
+    for (int i = 0; i < count; ++i) {
+        const Dev* w = mats[i].w;
+        if (!w || !w->p || w->scale != 1.0f || w->n_in % 256 || !nemochonk::mats_type((int) w->type)) return false;
+        nemochonk::MatsJob& j = jobs[i];
+        j.type = (int) w->type, j.n_in = w->n_in, j.n_out = w->n_out, j.count = j.x_every = 1;
+        j.w = w->p, j.x = w->type == kTypeBF16 ? (const void*) x : xq, j.y = mats[i].y;
+    }
+    nemochonk::mats(jobs, count, mats_rows, stream);
+    return true;
+}
+
 bool decode_q8_many(int n_in, int ncols, const DecodeMat* mats, int count, const void* xq, void* stream) {
     static const bool mixed_on = env::env_flag_default("STRATA_NEMO_MIXED", true);
     if (count < 1 || count > 8 || ncols < 1 || ncols > 8 || !xq) return false;
@@ -1423,9 +1443,9 @@ void Nemochonk::assign_scratch() {
         xq_lat_ = (void*) fb(xl);
         xq_hid_ = (void*) fb(xh);
         xq_short_ = (void*) fb((kernels::native_q8_1_bytes(n_embd_) + 3) / 4);
-        dec_hid_ = fb((size_t) n_used_ * (size_t) n_ff_expert_);
+        dec_hid_ = fb((size_t) (n_used_ + 1) * (size_t) n_ff_expert_);   // and the shared expert's, for bell_tail()
         dec_out_ = fb((size_t) n_used_ * (size_t) latent_);
-        dec_hid_q8_ = (void*) fb(((size_t) n_used_ * kernels::native_q8_1_bytes(n_ff_expert_) + 3) / 4);
+        dec_hid_q8_ = (void*) fb(((size_t) (n_used_ + 1) * kernels::native_q8_1_bytes(n_ff_expert_) + 3) / 4);
         lat_cpu_dev_ = fb((size_t) latent_);
     }
 #endif
@@ -2049,6 +2069,30 @@ void Nemochonk::bell_tail(int il) {
         return;
     }
     bell_mark(il, 15);
+    const void* const* table = d_bell_slots_ + (size_t) il * (size_t) n_expert_;
+    const size_t hid_q8 = kernels::native_q8_1_bytes(n_ff_expert_);
+    const bool one = (mats_on & 2) && n_ff_shexp_ == n_ff_expert_ && L.sh_up.scale == 1.0f && L.sh_down.scale == 1.0f &&
+                     !float_matrix(L.sh_up.type) && !float_matrix(L.sh_down.type) && nemochonk::mats_type((int) L.sh_up.type) &&
+                     nemochonk::mats_type((int) L.sh_down.type) && nemochonk::mats_type((int) L.gu_type) &&
+                     nemochonk::mats_type((int) L.d_type) && latent_ % 256 == 0;
+    if (one) {   // the shared expert is the one after the picks
+        const nemochonk::MatsJob ups[2] = {
+            {(int) L.gu_type, latent_, n_ff_expert_, n_used_, nullptr, table, d_bell_ids_, 0, xq_lat_, 0, n_used_, dec_hid_,
+             (size_t) n_ff_expert_},
+            {(int) L.sh_up.type, n_embd_, n_ff_shexp_, 1, L.sh_up.p, nullptr, nullptr, 0, xq_, 0, 1,
+             dec_hid_ + (size_t) n_used_ * (size_t) n_ff_expert_, 0}};
+        for (const int m : {16, 17, 3}) bell_mark(il, m);
+        nemochonk::mats(ups, 2, mats_rows, st_);
+        bell_mark(il, 18);
+        nemochonk::sqrelu_q8_1(dec_hid_, dec_hid_q8_, (n_used_ + 1) * n_ff_expert_, 16.0f, st_);
+        bell_mark(il, 19);
+        const nemochonk::MatsJob downs[2] = {
+            {(int) L.d_type, n_ff_expert_, latent_, n_used_, nullptr, table, d_bell_ids_, L.gu2(), dec_hid_q8_, hid_q8, 1,
+             dec_out_, (size_t) latent_},
+            {(int) L.sh_down.type, n_ff_shexp_, n_embd_, 1, L.sh_down.p, nullptr, nullptr, 0,
+             (const uint8_t*) dec_hid_q8_ + (size_t) n_used_ * hid_q8, 0, 1, fo_, 0}};
+        nemochonk::mats(downs, 2, mats_rows, st_);
+    } else {
     lin(L.sh_up, xn_, h_, 1, xq_);
     bell_mark(il, 16);
     if (float_matrix(L.sh_down.type)) {
@@ -2061,7 +2105,6 @@ void Nemochonk::bell_tail(int il) {
         lin(L.sh_down, h_, fo_, 1, xq_hid_);
     }
     bell_mark(il, 3);
-    const void* const* table = d_bell_slots_ + (size_t) il * (size_t) n_expert_;
     const kernels::MmvqIds up{table, d_bell_ids_, 0, xq_lat_, 0, n_used_, dec_hid_, (size_t) n_ff_expert_};
     kernels::native_mmvq_ids((int) L.gu_type, up, n_used_, latent_, n_ff_expert_, st_);
     bell_mark(il, 18);
@@ -2070,6 +2113,7 @@ void Nemochonk::bell_tail(int il) {
     const kernels::MmvqIds down{table, d_bell_ids_, L.gu2(), dec_hid_q8_, kernels::native_q8_1_bytes(n_ff_expert_), 1,
                                 dec_out_, (size_t) latent_};
     kernels::native_mmvq_ids((int) L.d_type, down, n_used_, n_ff_expert_, latent_, st_);
+    }
     bell_mark(il, 4);
     nemochonk::bell_take(dec_out_, d_bell_ids_, d_bell_w_, table, n_used_, h_dec_cpu_, (nemochonk::DecodeBell*) h_bell_,
                          d_bell_seq_, lat_cpu_dev_, latent_, st_);
@@ -2434,7 +2478,8 @@ void Nemochonk::gdp_layer(Block& B, int il, int n) {
         {&B.wq, gdp_q_}, {&B.wk, gdp_k_}, {&B.wv, gdp_v_},
         {&B.wg, gdp_gate_}, {&B.alpha, gdp_alpha_}, {&B.beta, gdp_beta_},
     };
-    if (!decode_q8_many(n_embd_, n, proj, 6, xq_, st_)) {
+    if (!(n == 1 && !snap_bits_ && (mats_on & 1) && decode_mats(proj, 6, xn_, xq_, st_)) &&
+        !decode_q8_many(n_embd_, n, proj, 6, xq_, st_)) {
         lin(B.wq, xn_, gdp_q_, n, xq_);
         lin(B.wk, xn_, gdp_k_, n, xq_);
         lin(B.wv, xn_, gdp_v_, n, xq_);

@@ -16770,13 +16770,19 @@ void Engine::ensure_nvfp4_grp_buffers() {
 #endif
 }
 
+// The packs whose rows read() keeps on the card between layers; a longer read takes them through RAM in every layer.
+static int read_card_packs() {
+    static const int packs = env::env_int_atoi_clamped("STRATA_POLY_READ_CARD_PACKS", 2, 2, 32);
+    return packs;
+}
+
 void Engine::shared_scratch() {
     const size_t n = (size_t) buf_rows_, e = n * n_embd_;
     const size_t ff = n * std::max({n_ff_, n_ff_shexp_, 2 * n_ff_exp_});
     const size_t card_ff =
         n_ff_exp_ > 0 ? std::max(ff, (size_t) card_rows() * 2 * (size_t) n_ff_exp_) : ff;
     // the draft block works in it too (draft_input()); read() keeps two calls' rows in it
-    r_ = fbuf(std::max(streams(), draft_ ? 3 : 1) * (size_t) (read_rows_ > rows_ ? 2 : 1) * n * n_embd_);
+    r_ = fbuf(std::max(streams(), draft_ ? 3 : 1) * (size_t) (read_rows_ > rows_ ? read_card_packs() : 1) * n * n_embd_);
     cur_ = fbuf(e);
     xn_ = fbuf(e);
     ao_ = fbuf(e);
@@ -31361,7 +31367,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
     const size_t part = (size_t) std::max(streams(), draft_ ? 3 : 1) * (size_t) buf_rows_ * e_row;   // a call's rows of r_
     float* const r0 = r_;
     const int64_t pos0 = pos_;
-    const bool host = n_packs > 2;
+    const bool host = n_packs > read_card_packs();
 #if defined(STRATA_GPU_METAL)
     const bool all_single_pack = std::all_of(packs_.begin(), packs_.end(), [](const Pack& pk) { return pk.n == 1; });
     const bool agg_base_ok =

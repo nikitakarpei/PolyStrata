@@ -1776,6 +1776,23 @@ void Nemochonk::bell_init() {
     d_bell_seq_ = (uint32_t*) dmalloc(2 * sizeof(uint32_t), "nemochonk bell");
     ck(cudaMemset(d_bell_slots_, 0, places * sizeof(void*)), "nemochonk bell");
     ck(cudaMemset(d_bell_seq_, 0, 2 * sizeof(uint32_t)), "nemochonk bell");
+    bell_route_ = env::env_int_atoi_clamped("STRATA_NEMO_ROUTE1", 0, 0, 3);
+    if (bell_route_ & 2) {
+        d_bell_gate_.assign(layers_.size(), nullptr);
+        uint32_t lost = 0;
+        for (const int il : bell_layers_) {
+            const Dev& g = layers_[(size_t) il].gate_inp;
+            if (g.type != 0 || g.scale != 1.0f) continue;
+            auto& out = d_bell_gate_[(size_t) il];
+            out = (uint16_t*) dmalloc((size_t) n_expert_ * (size_t) n_embd_ * 2, "nemochonk router");
+            nemochonk::gate_to_bf16(fp(g), out, n_expert_ * n_embd_, d_bell_seq_, st_);
+        }
+        ck(cudaMemcpyAsync(&lost, d_bell_seq_, sizeof(lost), cudaMemcpyDeviceToHost, cs(st_)), "nemochonk router");
+        ck(cudaStreamSynchronize(cs(st_)), "nemochonk router");
+        ck(cudaMemset(d_bell_seq_, 0, 2 * sizeof(uint32_t)), "nemochonk bell");
+        if (lost) d_bell_gate_.clear(), bell_route_ &= ~2;
+        std::fprintf(stderr, "strata-poly: nemochonk: routers as BF16: %u values lost%s\n", lost, lost ? ", not used" : "");
+    }
     if (env::env_flag_default("STRATA_NEMO_BELL_TIME", false, env::BoolParse::OneFirst)) {
         h_bell_t_ = (unsigned long long*) hmalloc(layers_.size() * kBellMarks * sizeof(*h_bell_t_), "nemochonk bell");
         bell_engine_marks = (unsigned long long*) hmalloc(2 * sizeof(*bell_engine_marks), "nemochonk bell");
@@ -1962,13 +1979,25 @@ void Nemochonk::bell_head(int il) {
     bool fused = false;
     if (L.gate_inp.type == 0 && L.gate_inp.scale == 1.0f && B.latent_down.type == kTypeQ8_0 &&
         B.latent_down.scale == 1.0f)
-        fused = nemochonk::decode_router_latent(L.gate_inp.p, B.latent_down.p, shortcut_, xq_short_, dec_rl_lat_, n_embd_,
-                                                n_expert_, latent_, st_);
+    {
+        const uint16_t* const half = d_bell_gate_.empty() ? nullptr : d_bell_gate_[(size_t) il];
+        fused = nemochonk::decode_router_latent(half ? (const void*) half : L.gate_inp.p, B.latent_down.p, shortcut_, xq_short_,
+                                                dec_rl_lat_, n_embd_, n_expert_, latent_, st_, half != nullptr);
+    }
     if (!fused) {
         lin(L.gate_inp, shortcut_, dec_rl_lat_, 1);
         lin(B.latent_down, shortcut_, dec_rl_lat_ + n_expert_, 1, xq_short_);
     }
     bell_mark(il, 8);
+    if (bell_route_ & 1) {
+        nemochonk::bell_route(dec_rl_lat_, B.probs_b_dev.p ? fp(B.probs_b_dev) : nullptr, d_bell_ids_, d_bell_w_, n_expert_,
+                              n_used_, kMinWeightSum, w_scale_, w_norm_ ? 1 : 0,
+                              d_bell_slots_ + (size_t) il * (size_t) n_expert_, dec_rl_lat_ + n_expert_, latent_, xq_lat_,
+                              h_bell_ids_ + (size_t) il * (size_t) n_used_, h_bell_w_ + (size_t) il * (size_t) n_used_,
+                              h_dec_lat_, (nemochonk::DecodeBell*) h_bell_, d_bell_seq_, st_);
+        for (const int p : {9, 10, 1}) bell_mark(il, p);
+        return;
+    }
     nemochonk::moe_route(dec_rl_lat_, B.probs_b_dev.p ? fp(B.probs_b_dev) : nullptr, d_bell_ids_, d_bell_w_, 1, n_expert_,
                          n_used_, kMinWeightSum, w_scale_, w_norm_ ? 1 : 0, st_);
     bell_mark(il, 9);
@@ -2625,7 +2654,7 @@ void Nemochonk::attn_layer(Block& B, int il, int n, int64_t pos) {
                                         xn_, fo_, fp(B.idx_k_norm), fp(B.idx_k_norm_b),
                                         B.k_codes + at * 256, B.v_codes + at * 256, B.k_scales + at * 8,
                                         B.v_scales + at * 8, B.idx_keys + at * 128, idx_q_, idx_w_};
-        nemochonk::attn1_inputs(in, n_embd_, idx_norm_eps_, st_);
+        nemochonk::attn1_inputs(in, n_embd_, idx_norm_eps_, h_, st_);
     } else if (!attn_batched) {
         lin(B.wq_a, xn_, q_, n, xq_);
         lin_pair(B.wk_a, B.wv_a, xn_, k_, v_, n, xq_);
@@ -2698,7 +2727,8 @@ void Nemochonk::attn_layer(Block& B, int il, int n, int64_t pos) {
                                          1.0f / sqrtf((float) (idx_dim_ * idx_heads_)), st_);
             }
             if (bell_open_) bell_mark(il, 14);
-            if (attn1 & 2) nemochonk::attn1_select(score_, (int) pos + 1, sel_, idx_top_k_, st_);
+            if (attn1 & 2) nemochonk::attn1_select(score_, (int) pos + 1, sel_, idx_top_k_, score_ + opt_.max_context,
+                                                       (size_t) (score_rows_ - 1) * (size_t) opt_.max_context, st_);
             else idx_select(score_, opt_.max_context, sel_ + (size_t) r0 * (size_t) idx_top_k_, idx_top_k_,
                                 idx_top_k_, 1, pos + r0, c, st_);
             r0 += c;

@@ -1719,6 +1719,71 @@ __global__ void bell_ring_kernel(const int32_t* __restrict__ ids, const float* _
     }
 }
 
+// moe_route_kernel() for one row, bell_ring_kernel() and the latent's Q8_1 in one block of 512 threads: a thread an
+// expert, which counts the experts before it.
+__global__ void __launch_bounds__(512) bell_route_kernel(
+    const float* __restrict__ logits, const float* __restrict__ bias, int32_t* __restrict__ ids, float* __restrict__ ws,
+    int n_expert, int n_used, float min_sum, float w_scale, int norm, const void* const* __restrict__ slots,
+    const float* __restrict__ x, int n, void* __restrict__ xq, int32_t* h_ids, float* h_w, float* hx, DecodeBell* bell,
+    uint32_t* seq) {
+    __shared__ float pick[512];
+    __shared__ float top_w[16];
+    __shared__ int top_id[16];
+    __shared__ int miss;
+    const int tid = (int) threadIdx.x;
+    float p = 0.0f, mine = -INFINITY;
+    if (tid < n_expert) {
+        p = 1.0f / (1.0f + expf(-logits[tid]));
+        mine = p + (bias ? bias[tid] : 0.0f);
+    }
+    pick[tid] = mine;
+    __syncthreads();
+    int rank = tid < n_expert ? 0 : n_used;
+    for (int j = 0; j < n_expert && rank < n_used; j += 8) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) rank += pick[j + i] > mine || (pick[j + i] == mine && j + i < tid);
+    }
+    if (rank < n_used) top_id[rank] = tid, top_w[rank] = p;
+    __syncthreads();
+    if (tid == 0) {
+        float sum = 0.0f;
+        for (int k = 0; k < n_used; ++k) sum += top_w[k];
+        const float denom = norm ? fmaxf(sum, min_sum) : 1.0f;
+        int any = 0;
+        for (int k = 0; k < n_used; ++k) {
+            float w = top_w[k] / denom;
+            if (w_scale != 0.0f) w *= w_scale;
+            const int e = top_id[k];
+            ids[k] = e, ws[k] = w;
+            h_ids[k] = e, h_w[k] = w;
+            any |= w != 0.0f && !slots[e];
+        }
+        miss = any;
+    }
+    __syncthreads();
+    for (int b = tid & ~31; b < n; b += 512) {   // a warp a group of 32
+        const int i = b + (tid & 31);
+        const float v = x[i];
+        if (miss) hx[i] = v;
+        q81_store(v, i, xq);
+    }
+    __threadfence_system();
+    __syncthreads();
+    if (tid == 0) {
+        const uint32_t s = seq[0] + 1;
+        seq[0] = s;
+        seq[1] = (uint32_t) miss;
+        bell_poke(&bell->passed, s);
+    }
+}
+
+__global__ void gate_to_bf16_kernel(const uint32_t* __restrict__ w, uint16_t* __restrict__ out, int n, uint32_t* lost) {
+    const int i = (int) (blockIdx.x * blockDim.x + threadIdx.x);
+    if (i >= n) return;
+    out[i] = (uint16_t) (w[i] >> 16);
+    if (w[i] & 0xffffu) atomicAdd(lost, 1u);
+}
+
 __global__ void bell_take_kernel(const float* __restrict__ gpu_out, const int32_t* __restrict__ ids,
                                  const float* __restrict__ w, const void* const* __restrict__ slots, int n_used,
                                  const float* hy, const DecodeBell* bell, const uint32_t* __restrict__ seq,
@@ -2530,6 +2595,7 @@ __device__ __forceinline__ void q81_store_warp_typed(float xi, int lane, DecQ81B
     if (lane == 0) y[block].ds = strata::kernels::q8_1_ds(d, sum);
 }
 
+template <bool HALF>
 __global__ void decode_router_latent_kernel(const float* __restrict__ gate_f32,
                                             const DecQ80Block* __restrict__ latent_q8,
                                             const float* __restrict__ shortcut,
@@ -2538,12 +2604,21 @@ __global__ void decode_router_latent_kernel(const float* __restrict__ gate_f32,
     const int row = (int) blockIdx.x;
     const int tid = (int) threadIdx.x;
     if (row < n_expert) {
-        const float4* wr = reinterpret_cast<const float4*>(gate_f32 + (size_t) row * (size_t) n_embd);
+        const float4* wr = reinterpret_cast<const float4*>(gate_f32 + (HALF ? 0 : (size_t) row * (size_t) n_embd));
+        const uint2* wh = reinterpret_cast<const uint2*>(gate_f32) + (HALF ? (size_t) row * (size_t) (n_embd / 4) : 0);
         const float4* x4 = reinterpret_cast<const float4*>(shortcut);
         const int nv = n_embd / 4;
         float acc = 0.0f;
         for (int i = tid; i < nv; i += (int) blockDim.x) {
-            const float4 w = wr[i], x = x4[i];
+            float4 w;
+            if (HALF) {
+                const uint2 h = wh[i];
+                w = make_float4(__uint_as_float(h.x << 16), __uint_as_float(h.x & 0xffff0000u),
+                                __uint_as_float(h.y << 16), __uint_as_float(h.y & 0xffff0000u));
+            } else {
+                w = wr[i];
+            }
+            const float4 x = x4[i];
             acc += w.x * x.x + w.y * x.y + w.z * x.z + w.w * x.w;
         }
         __shared__ float part[32];
@@ -2729,14 +2804,20 @@ bool decode_moe_combine_latent_hc3(const float* gpu_out, const float* weights, i
 }
 
 bool decode_router_latent(const void* gate_f32, const void* latent_q8, const float* shortcut,
-                          const void* shortcut_q8, float* out, int n_embd, int n_expert, int latent, void* stream) {
+                          const void* shortcut_q8, float* out, int n_embd, int n_expert, int latent, void* stream,
+                          bool gate_bf16) {
     if (!gate_f32 || !latent_q8 || !shortcut || !shortcut_q8 || !out || n_embd <= 0 || (n_embd % 32) != 0 ||
         n_expert <= 0 || latent <= 0)
         return false;
     const int blocks = n_expert + latent;
-    decode_router_latent_kernel<<<blocks, 128, 0, (cudaStream_t) stream>>>(
-        (const float*) gate_f32, (const DecQ80Block*) latent_q8, shortcut, (const DecQ81Block*) shortcut_q8, out,
-        n_embd, n_expert, latent);
+    if (gate_bf16)
+        decode_router_latent_kernel<true><<<blocks, 128, 0, (cudaStream_t) stream>>>(
+            (const float*) gate_f32, (const DecQ80Block*) latent_q8, shortcut, (const DecQ81Block*) shortcut_q8, out,
+            n_embd, n_expert, latent);
+    else
+        decode_router_latent_kernel<false><<<blocks, 128, 0, (cudaStream_t) stream>>>(
+            (const float*) gate_f32, (const DecQ80Block*) latent_q8, shortcut, (const DecQ81Block*) shortcut_q8, out,
+            n_embd, n_expert, latent);
     check_launch("decode_router_latent");
     return true;
 }
@@ -3123,6 +3204,20 @@ void bell_ring(const int32_t* ids, const float* w, const void* const* slots, int
                int32_t* h_ids, float* h_w, float* hx, DecodeBell* bell, uint32_t* seq, void* stream) {
     bell_ring_kernel<<<1, 256, 0, (cudaStream_t) stream>>>(ids, w, slots, n_used, x, n, h_ids, h_w, hx, bell, seq);
     check_launch("bell_ring");
+}
+
+void bell_route(const float* logits, const float* bias, int32_t* ids, float* ws, int n_expert, int n_used, float min_sum,
+                float w_scale, int norm, const void* const* slots, const float* x, int n, void* xq, int32_t* h_ids,
+                float* h_w, float* hx, DecodeBell* bell, uint32_t* seq, void* stream) {
+    if (n_expert > 512 || n_expert % 8 != 0 || n_used > 16 || n % 32 != 0) throw std::runtime_error("nemochonk bell_route: shape");
+    bell_route_kernel<<<1, 512, 0, (cudaStream_t) stream>>>(logits, bias, ids, ws, n_expert, n_used, min_sum, w_scale,
+                                                            norm, slots, x, n, xq, h_ids, h_w, hx, bell, seq);
+    check_launch("bell_route");
+}
+
+void gate_to_bf16(const float* w, uint16_t* out, int n, uint32_t* lost, void* stream) {
+    gate_to_bf16_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>((const uint32_t*) w, out, n, lost);
+    check_launch("gate_to_bf16");
 }
 
 void bell_stamp(unsigned long long* at, void* stream) {

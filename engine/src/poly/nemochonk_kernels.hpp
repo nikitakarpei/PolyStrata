@@ -79,7 +79,8 @@ bool decode_moe_combine_latent_hc3(const float* gpu_out, const float* weights, i
 /// Decode MoE router + latent shortcut in one launch: F32 gate_inp (n_expert rows) and Q8_0 latent_down (latent rows)
 /// against the same pre-mixer shortcut (float and its Q8_1 image), the outputs contiguous as out[0..n_expert+latent).
 bool decode_router_latent(const void* gate_f32, const void* latent_q8, const float* shortcut, const void* shortcut_q8,
-                          float* out, int n_embd, int n_expert, int latent, void* stream);
+                          float* out, int n_embd, int n_expert, int latent, void* stream,
+                          bool gate_bf16 = false);
 
 /// Decode attention: store three fp16 rows (K, V, indexer K) to their caches in one launch.
 void store_f16_3_decode(const float* k, const float* v, const float* idx_k, uint16_t* k_cache, uint16_t* v_cache,
@@ -117,6 +118,14 @@ void bell_ring(const int32_t* ids, const float* w, const void* const* slots, int
 /// out = sum of w[k] * gpu_out[k] over the picks in VRAM, plus the host's share hy where bell_ring() asked for one.
 void bell_take(const float* gpu_out, const int32_t* ids, const float* w, const void* const* slots, int n_used,
                const float* hy, const DecodeBell* bell, const uint32_t* seq, float* out, int n, void* stream);
+
+/// moe_route() of one row, bell_ring() and the latent's Q8_1 into xq, in one launch.
+void bell_route(const float* logits, const float* bias, int32_t* ids, float* ws, int n_expert, int n_used, float min_sum,
+                float w_scale, int norm, const void* const* slots, const float* x, int n, void* xq, int32_t* h_ids,
+                float* h_w, float* hx, DecodeBell* bell, uint32_t* seq, void* stream);
+
+/// n F32 values as BF16, and in *lost (zero before) how many of them it does not hold.
+void gate_to_bf16(const float* w, uint16_t* out, int n, uint32_t* lost, void* stream);
 
 /// *at (pinned) = the card's clock in ns when the launches before this one are done.
 void bell_stamp(unsigned long long* at, void* stream);

@@ -205,6 +205,8 @@ private:
     size_t bell_done_ = 0;              ///< and in this token
     std::vector<int> bell_layers_;      ///< the layers with experts, in order
     std::vector<void*> bell_g_;
+    int bell_route_ = 0;                       ///< STRATA_NEMO_ROUTE1: 1 the picks and the ring in one launch, 2 BF16 routers
+    std::vector<uint16_t*> d_bell_gate_;       ///< by layer: its router as BF16, when that loses nothing
     // STRATA_NEMO_BELL_TIME=1: where a queued token's time goes, by the card's clock.
     static constexpr int kBellMarks = 15;
     void bell_mark(int il, int point);

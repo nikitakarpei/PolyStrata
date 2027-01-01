@@ -14,7 +14,8 @@ namespace {
 constexpr int kW = 32;
 constexpr int kHeads = 16, kDim = 256, kSplits = 32, kSplitWarps = 8;
 constexpr int kSelect = 1024;
-constexpr int kInThreads = 1024;
+constexpr int kInThreads = 256, kStoreThreads = 17 * 32;
+constexpr int kPart = 1024, kTopBins = 2048;   // select's long way: a block's scores, and the bins of its first look
 
 void launched(const char* what) {
     const cudaError_t e = cudaGetLastError();
@@ -54,17 +55,15 @@ __device__ __forceinline__ float bf16_row(const uint4* __restrict__ w, const flo
     return sum32(a);
 }
 
-// Blocks 0-7: K; 8-15: V; 16: the indexer's key; 17: its weights; 18-33: its query.  A warp a row, 32 rows a block: a
-// block of K or V is one Q8_0 group.
-__global__ void __launch_bounds__(kInThreads) inputs_kernel(const Attn1Inputs in, int n_in, float eps) {
+// Eight rows a block, a warp a row: blocks 0-31 K, 32-63 V, 64-79 the indexer's key, 80 its weights, 81-144 its query.
+// K, V and the key go to y: 640 floats.
+__global__ void __launch_bounds__(kInThreads) inputs_kernel(const Attn1Inputs in, int n_in, float* __restrict__ y) {
     __shared__ float4 xs[kAttn1MaxIn / 4];
-    __shared__ float y[128];
     const int b = (int) blockIdx.x, tid = (int) threadIdx.x, lane = tid & 31, warp = tid >> 5;
-    const float4* x = reinterpret_cast<const float4*>(b >= 18 ? in.x_query : in.x);
+    const float4* x = reinterpret_cast<const float4*>(b > 80 ? in.x_query : in.x);
     for (int i = tid; i < n_in / 4; i += kInThreads) xs[i] = x[i];
     __syncthreads();
-    const size_t row4 = (size_t) n_in / 8;
-    if (b == 17) {
+    if (b == 80) {
         if (warp >= 4) return;
         const float4* w = reinterpret_cast<const float4*>(in.ip) + (size_t) warp * (size_t) (n_in / 4);
         float a = 0.0f;
@@ -74,43 +73,37 @@ __global__ void __launch_bounds__(kInThreads) inputs_kernel(const Attn1Inputs in
         if (lane == 0) in.idx_w[warp] = a;
         return;
     }
-    if (b >= 18) {
-        const int row = (b - 18) * 32 + warp;
-        const float a = bf16_row(reinterpret_cast<const uint4*>(in.iq) + (size_t) row * row4, xs, n_in, lane);
-        if (lane == 0) in.idx_q[row] = a;
+    const int first = b < 32 ? 0 : b < 64 ? 32 : b < 80 ? 64 : 81;
+    const void* m = b < 32 ? in.wk : b < 64 ? in.wv : b < 80 ? in.ik : in.iq;
+    const int row = (b - first) * 8 + warp;
+    const float a = bf16_row(reinterpret_cast<const uint4*>(m) + (size_t) row * (size_t) (n_in / 8), xs, n_in, lane);
+    if (lane == 0) (b > 80 ? in.idx_q : y + first * 8)[row] = a;
+}
+
+// Warps 0-7: a Q8_0 group of K each, as store_q8() makes it; 8-15: of V; 16: the key's LayerNorm.
+__global__ void inputs_store_kernel(const Attn1Inputs in, const float* __restrict__ y, float eps) {
+    const int lane = (int) threadIdx.x & 31, warp = (int) threadIdx.x >> 5;
+    if (warp < 16) {
+        const float v = y[warp * 32 + lane];
+        const float amax = max32(fabsf(v));
+        const float d = amax > 0.0f ? fminf(amax / 127.0f, 515.5f) : 0.0f;
+        const float id = d > 0.0f ? 1.0f / d : 0.0f;
+        const int g = warp & 7;
+        if (lane == 0) (warp < 8 ? in.k_scales : in.v_scales)[g] = __half_as_ushort(__float2half(d));
+        (warp < 8 ? in.k_codes : in.v_codes)[g * 32 + lane] =
+            isnan(v) ? (int8_t) 0 : (int8_t) fminf(fmaxf(rintf(v * id), -127.0f), 127.0f);
         return;
     }
-    if (b == 16) {
-        for (int r = 0; r < 4; ++r) {
-            const int row = r * 32 + warp;
-            const float a = bf16_row(reinterpret_cast<const uint4*>(in.ik) + (size_t) row * row4, xs, n_in, lane);
-            if (lane == 0) y[row] = a;
-        }
-        __syncthreads();
-        if (warp != 0) return;
-        const float mean = sum32(y[lane] + y[lane + 32] + y[lane + 64] + y[lane + 96]) / 128.0f;
-        float v = 0.0f;
-        for (int i = lane; i < 128; i += 32) v += (y[i] - mean) * (y[i] - mean);
-        const float s = 1.0f / sqrtf(sum32(v) / 128.0f + eps);
-        for (int i = lane; i < 128; i += 32)
-            in.idx_keys[i] = __half_as_ushort(__float2half((y[i] - mean) * s * in.ik_norm[i] + in.ik_bias[i]));
-        return;
+    const float* k = y + 512 + lane;
+    const float a[4] = {k[0], k[32], k[64], k[96]};
+    const float mean = sum32(a[0] + a[1] + a[2] + a[3]) / 128.0f;
+    float v = 0.0f;
+    for (int i = 0; i < 4; ++i) v += (a[i] - mean) * (a[i] - mean);
+    const float s = 1.0f / sqrtf(sum32(v) / 128.0f + eps);
+    for (int i = 0; i < 4; ++i) {
+        const int at = lane + 32 * i;
+        in.idx_keys[at] = __half_as_ushort(__float2half((a[i] - mean) * s * in.ik_norm[at] + in.ik_bias[at]));
     }
-    const bool is_k = b < 8;
-    const int g = b & 7;
-    const float a = bf16_row(reinterpret_cast<const uint4*>(is_k ? in.wk : in.wv) + (size_t) (g * 32 + warp) * row4, xs,
-                             n_in, lane);
-    if (lane == 0) y[warp] = a;
-    __syncthreads();
-    if (warp != 0) return;
-    // store_q8()'s code
-    const float v = y[lane];
-    const float amax = max32(fabsf(v));
-    const float d = amax > 0.0f ? fminf(amax / 127.0f, 515.5f) : 0.0f;
-    const float id = d > 0.0f ? 1.0f / d : 0.0f;
-    if (lane == 0) (is_k ? in.k_scales : in.v_scales)[g] = __half_as_ushort(__float2half(d));
-    (is_k ? in.k_codes : in.v_codes)[g * 32 + lane] =
-        isnan(v) ? (int8_t) 0 : (int8_t) fminf(fmaxf(rintf(v * id), -127.0f), 127.0f);
 }
 
 // ---- the indexer's picks ---------------------------------------------------
@@ -147,8 +140,63 @@ __device__ __forceinline__ int before(int x, int* part, int* all) {
     return r;
 }
 
+// The long way, for more scores than a block reads quickly.  Work: the bins, a count a block, then the scores and the
+// places that may be picked, in order of place.
+struct Long {
+    int *bins, *count;
+    float *some, *score;
+    int32_t *some_at, *place;
+};
+
+__global__ void __launch_bounds__(kPart) long_count_kernel(const float* __restrict__ s, int n, const Long w) {
+    __shared__ int hist[kTopBins];
+    const int tid = (int) threadIdx.x, i = (int) blockIdx.x * kPart + tid;
+    hist[tid] = hist[tid + kPart] = 0;
+    __syncthreads();
+    if (i < n) atomicAdd(&hist[key_of(s[i]) >> 21], 1);
+    __syncthreads();
+    for (int b = tid; b < kTopBins; b += kPart)
+        if (hist[b]) atomicAdd(&w.bins[b], hist[b]);
+}
+
+// A block's scores in the cut's bin or above it, packed at the block's own place.
+__global__ void __launch_bounds__(kPart) long_keep_kernel(const float* __restrict__ s, int n, int n_top, const Long w) {
+    __shared__ int part[kPart / kW];
+    __shared__ int cut;
+    const int tid = (int) threadIdx.x, first = (int) blockIdx.x * kPart, i = first + tid;
+    const int hi = kTopBins - 1 - 2 * tid;
+    const int c0 = w.bins[hi], c1 = w.bins[hi - 1];
+    int all = 0;
+    const int b = before(c0 + c1, part, &all);
+    if (b < n_top && b + c0 >= n_top) cut = hi;
+    else if (b + c0 < n_top && b + c0 + c1 >= n_top) cut = hi - 1;
+    __syncthreads();
+    const float v = i < n ? s[i] : 0.0f;
+    const int keep = i < n && (int) (key_of(v) >> 21) >= cut;
+    const int at = before(keep, part, &all);
+    if (keep) w.some[first + at] = v, w.some_at[first + at] = i;
+    if (tid == 0) w.count[blockIdx.x] = all;
+}
+
+// Those of all blocks together; the whole count behind the last block's.
+__global__ void __launch_bounds__(kPart) long_join_kernel(int blocks, const Long w) {
+    const int tid = (int) threadIdx.x, b = (int) blockIdx.x;
+    int at = 0;
+    for (int i = tid & 31; i < b; i += kW) at += w.count[i];
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) at += __shfl_xor_sync(0xffffffffu, at, o, kW);
+    const int n = w.count[b];
+    if (tid < n) {
+        w.score[at + tid] = w.some[b * kPart + tid];
+        w.place[at + tid] = w.some_at[b * kPart + tid];
+    }
+    if (tid == 0 && b == blocks - 1) w.count[blocks] = at + n;
+}
+
 __global__ void __launch_bounds__(kSelect) select_kernel(const float* __restrict__ s, int n, int32_t* __restrict__ sel,
-                                                         int n_top) {
+                                                         int n_top, const int* __restrict__ n_at,
+                                                         const int32_t* __restrict__ place) {
+    if (n_at) n = *n_at;
     __shared__ int hist[2048];
     __shared__ int part[kSelect / kW];
     __shared__ int pick[3];
@@ -198,7 +246,7 @@ __global__ void __launch_bounds__(kSelect) select_kernel(const float* __restrict
     int at = g0 + min(e0, need);
     for (int i = lo; i < hi; ++i) {
         const uint32_t k = key_of(s[i]) & mask;
-        if (k > cut || (k == cut && e0++ < need)) sel[at++] = i;
+        if (k > cut || (k == cut && e0++ < need)) sel[at++] = place ? place[i] : i;
     }
 }
 
@@ -303,15 +351,39 @@ __global__ void look_join_kernel(const float* __restrict__ pm, const float* __re
 
 }  // namespace
 
-void attn1_inputs(const Attn1Inputs& in, int n_in, float eps, void* stream) {
+void attn1_inputs(const Attn1Inputs& in, int n_in, float eps, float* work, void* stream) {
     if (n_in <= 0 || n_in > kAttn1MaxIn || n_in % 256 != 0) throw std::runtime_error("attn1_inputs: n_in");
-    inputs_kernel<<<in.iq ? 34 : 17, kInThreads, 0, (cudaStream_t) stream>>>(in, n_in, eps);
+    inputs_kernel<<<in.iq ? 145 : 80, kInThreads, 0, (cudaStream_t) stream>>>(in, n_in, work);
     launched("attn1_inputs");
+    inputs_store_kernel<<<1, kStoreThreads, 0, (cudaStream_t) stream>>>(in, work, eps);
+    launched("attn1_inputs store");
 }
 
-void attn1_select(const float* score, int n, int32_t* sel, int n_top, void* stream) {
+void attn1_select(const float* score, int n, int32_t* sel, int n_top, float* work, size_t work_floats, void* stream) {
     if (n <= n_top || n_top < 1) throw std::runtime_error("attn1_select: nothing to leave out");
-    select_kernel<<<1, kSelect, 0, (cudaStream_t) stream>>>(score, n, sel, n_top);
+    const cudaStream_t st = (cudaStream_t) stream;
+    const int blocks = (n + kPart - 1) / kPart;
+    const size_t room = (size_t) blocks * kPart;
+    if (n < kAttn1Long || !work || work_floats < kTopBins + (size_t) blocks + 1 + 4 * room) {
+        select_kernel<<<1, kSelect, 0, st>>>(score, n, sel, n_top, nullptr, nullptr);
+        launched("attn1_select");
+        return;
+    }
+    Long w;
+    w.bins = (int*) work;
+    w.some = work + kTopBins;
+    w.some_at = (int32_t*) w.some + room;
+    w.score = w.some + 2 * room;
+    w.place = (int32_t*) w.some + 3 * room;
+    w.count = (int*) w.some + 4 * room;
+    if (cudaMemsetAsync(w.bins, 0, kTopBins * sizeof(int), st) != cudaSuccess) launched("attn1_select bins");
+    long_count_kernel<<<blocks, kPart, 0, st>>>(score, n, w);
+    launched("attn1_select count");
+    long_keep_kernel<<<blocks, kPart, 0, st>>>(score, n, n_top, w);
+    launched("attn1_select keep");
+    long_join_kernel<<<blocks, kPart, 0, st>>>(blocks, w);
+    launched("attn1_select join");
+    select_kernel<<<1, kSelect, 0, st>>>(w.score, n, sel, n_top, w.count + blocks, w.place);
     launched("attn1_select");
 }
 

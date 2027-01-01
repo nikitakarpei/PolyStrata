@@ -1,6 +1,7 @@
 // src/poly/nemochonk_attn1.hpp - NemoChonk's attention for one written token, spread over the whole card.
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 
 namespace strata::poly::nemochonk {
@@ -16,10 +17,13 @@ struct Attn1Inputs {
     float *idx_q, *idx_w;
 };
 constexpr int kAttn1MaxIn = 4096;
-void attn1_inputs(const Attn1Inputs& in, int n_in, float eps, void* stream);
+/// work: 640 floats.
+void attn1_inputs(const Attn1Inputs& in, int n_in, float eps, float* work, void* stream);
 
 /// The n_top highest of n scores (the lower place first among equals), as ascending places.  n > n_top.
-void attn1_select(const float* score, int n, int32_t* sel, int n_top, void* stream);
+/// From kAttn1Long scores on in more launches, when work holds 4 n + 7000 floats and n / 1024 more.
+constexpr int kAttn1Long = 32768;
+void attn1_select(const float* score, int n, int32_t* sel, int n_top, float* work, size_t work_floats, void* stream);
 
 /// attend() for one row of 16 heads x 256 values over a Q8_0 cache with one KV head.  sel null: the places below n_keys.
 /// partial: 16 * 32 * 258 floats.

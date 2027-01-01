@@ -24734,7 +24734,9 @@ void Engine::run(const int32_t* tokens, int n) {
     lock_settle();
     const int follow_written =
         keep_replaying_ ? 0 : compute_follow_decay_tokens(windowed_, n, moe_stage_min_rows(), last_kept_tokens_);
-    if (n_swap_ > 0) {
+    const bool swaps_done = swaps_early_at_ == pos_ && n < moe_stage_min_rows() && !keep_replaying_;
+    swaps_early_at_ = -1;
+    if (n_swap_ > 0 && !swaps_done) {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
         const bool drain_loan =
             cuda_agg_run_drains_loan_ret(cuda_agg_async_return_, freeze_experts_, n, moe_stage_min_rows());
@@ -30514,6 +30516,17 @@ void Engine::eval(const int32_t* tokens, int n, bool want_logits) {
             timed_tail();
         }
         const bool folded_use = (want_logits && n == 1) ? queue_fold_use() : false;
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+        // STRATA_POLY_SWAPS_EARLY: the next token's swaps while the card does this one's logits.  Every layer has its
+        // experts' answers by now, and a slot given up is only written once the card is done with this token.
+        static const bool early = env::env_flag_default("STRATA_POLY_SWAPS_EARLY", false, env::BoolParse::OneFirst);
+        if (early && want_logits && n == 1 && n_swap_ > 0 && !folded_use && !windowed_ && !draft_ && !split_ && !next_ &&
+            !pass_ && !card_far_ && !bell_counts_ && !freeze_experts_ && !keep_replaying_ && !loan_ret_.active()) {
+            settle_swaps();
+            follow(1);
+            swaps_early_at_ = pos_ + 1;
+        }
+#endif
         if (want_logits) {
             sync_st("eval");
             bell_engine_cpu[0] = bell_now();
@@ -30526,7 +30539,7 @@ void Engine::eval(const int32_t* tokens, int n, bool want_logits) {
     if (draft_) draft_rows(tokens, ahead_pos_ == pos_ && tokens[0] == ahead_tok_ ? 1 : 0, n);
     if (want_logits && n == 1) {
         async_rank_last_written_ = 1;
-        kick_async_rank(1);
+        if (swaps_early_at_ < 0) kick_async_rank(1);
     }
     on_eval_done(pos_, n);
     pos_ += n;

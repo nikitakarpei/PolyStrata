@@ -12,6 +12,7 @@
 #include "dflash2_poly.hpp"
 #include "nemochonk_attn1.hpp"
 #include "nemochonk_mats.hpp"
+#include "nemochonk_ends.hpp"
 #include "nemochonk_kernels.hpp"
 #include "qwen4_kernels.hpp"
 #include "qwen4_lm_head_sm120.hpp"
@@ -161,6 +162,10 @@ struct DecodeMat {
 // STRATA_NEMO_MATS: one launch for 1 a mixer's input matrices, 2 the shared expert's and the card's experts', up and down
 const int mats_on = env::env_int_atoi_clamped("STRATA_NEMO_MATS", 0, 0, 3);
 
+// STRATA_NEMO_ENDS: 1 the norms in one pass, 2 the experts' sum normed once and their way up a warp a row, 4 a mixer's
+// output and the dense block by mats().
+const int ends_on = env::env_int_atoi_clamped("STRATA_NEMO_ENDS", 0, 0, 7);
+
 // One decode row's matrices of one input in one launch: xq for the quantized ones, x for BF16.
 bool decode_mats(const DecodeMat* mats, int count, const float* x, const void* xq, void* stream) {
     nemochonk::MatsJob jobs[nemochonk::kMatsJobs] = {};
@@ -173,6 +178,17 @@ bool decode_mats(const DecodeMat* mats, int count, const float* x, const void* x
         j.w = w->p, j.x = w->type == kTypeBF16 ? (const void*) x : xq, j.y = mats[i].y;
     }
     nemochonk::mats(jobs, count, 1, false, stream);
+    return true;
+}
+
+bool decode_mat1(const Dev& w, const void* xq, float* y, void* stream) {
+    if (!(ends_on & 4) || !w.p || !xq || w.scale != 1.0f || w.n_in % 256 || w.type == kTypeBF16 ||
+        !nemochonk::mats_type((int) w.type))
+        return false;
+    nemochonk::MatsJob j{};
+    j.type = (int) w.type, j.n_in = w.n_in, j.n_out = w.n_out, j.count = j.x_every = 1;
+    j.w = w.p, j.x = xq, j.y = y;
+    nemochonk::mats(&j, 1, 4, true, stream);
     return true;
 }
 
@@ -2011,6 +2027,11 @@ void Nemochonk::bell_head(int il) {
     Block& B = blocks_[(size_t) il];
     const bool moe = B.ffn == Ffn::kMoe;
     bell_mark(il, 0);
+    if ((ends_on & 1) && n_embd_ == nemochonk::kEndsEmbd && L.attn_norm.p && (!moe || B.ffn_pre_exp_norm.p))
+        nemochonk::pre_norm1(r_, fp(B.hc_attn_read), fp(L.attn_norm), moe ? fp(B.hc_moe_read) : nullptr,
+                             moe ? fp(B.ffn_pre_exp_norm) : nullptr, xn_, moe ? shortcut_ : nullptr, xq_,
+                             moe ? xq_short_ : nullptr, rms_eps_, st_);
+    else
     nemochonk::hc3_pre_norm(r_, fp(B.hc_attn_read), fp(L.attn_norm), moe ? fp(B.hc_moe_read) : nullptr,
                             moe ? fp(B.ffn_pre_exp_norm) : nullptr, xn_, moe ? shortcut_ : nullptr, xq_, n_embd_, 1,
                             rms_eps_, st_, moe ? xq_short_ : nullptr);
@@ -2059,6 +2080,10 @@ void Nemochonk::bell_tail(int il) {
         bell_mark(il, 6);
         return;
     }
+    if ((ends_on & 1) && n_embd_ == nemochonk::kEndsEmbd && L.ffn_norm.p)
+        nemochonk::write_norm1(r_, fp(B.hc_attn_mix), fp(B.hc_attn_write), ao_, fp(B.hc_ffn_read), fp(L.ffn_norm), xn_, xq_,
+                               rms_eps_, st_);
+    else
     nemochonk::hc3_write_ffn_norm(r_, fp(B.hc_attn_mix), fp(B.hc_attn_write), ao_, fp(B.hc_ffn_read), fp(L.ffn_norm),
                                   xn_, xq_, n_embd_, 1, rms_eps_, st_);
     if (B.ffn == Ffn::kDense) {
@@ -2114,6 +2139,14 @@ void Nemochonk::bell_tail(int il) {
     kernels::native_mmvq_ids((int) L.d_type, down, n_used_, n_ff_expert_, latent_, st_);
     }
     bell_mark(il, 4);
+    if ((ends_on & 2) && n_embd_ == nemochonk::kEndsEmbd && latent_ == nemochonk::kEndsLatent) {
+        nemochonk::take_norm(dec_out_, d_bell_ids_, d_bell_w_, table, n_used_, h_dec_cpu_, (nemochonk::DecodeBell*) h_bell_,
+                             d_bell_seq_, fp(B.routed_norm), xq_lat_, rms_eps_, st_);
+        bell_mark(il, 5);
+        nemochonk::up_write(B.latent_up.p, xq_lat_, r_, fo_, fp(B.hc_ffn_mix), fp(B.hc_ffn_write), st_);
+        bell_mark(il, 6);
+        return;
+    }
     nemochonk::bell_take(dec_out_, d_bell_ids_, d_bell_w_, table, n_used_, h_dec_cpu_, (nemochonk::DecodeBell*) h_bell_,
                          d_bell_seq_, lat_cpu_dev_, latent_, st_);
     bell_mark(il, 5);
@@ -2437,14 +2470,14 @@ void Nemochonk::dense_ffn(const Block& B, int il, int n) {
     (void) il;
     const bool prof = nprof().mode == 1;
     double t0 = prof ? nemo_now_ms() : 0.0;
-    lin(B.ffn_up, xn_, h_, n, xq_);
+    if (!(n == 1 && decode_mat1(B.ffn_up, xq_, h_, st_))) lin(B.ffn_up, xn_, h_, n, xq_);
     if (n == 1) {
         if (float_matrix(B.ffn_down.type)) {
             nemochonk::sqrelu_clamp(h_, h_, n_ff_, 16.0f, st_);
             lin(B.ffn_down, h_, fo_, 1);
         } else {
             nemochonk::sqrelu_q8_1(h_, xq_hid_, n_ff_, 16.0f, st_);
-            lin(B.ffn_down, h_, fo_, 1, xq_hid_);
+            if (!decode_mat1(B.ffn_down, xq_hid_, fo_, st_)) lin(B.ffn_down, h_, fo_, 1, xq_hid_);
         }
     } else {
         nemochonk::sqrelu_clamp(h_, h_, n * n_ff_, 16.0f, st_);
@@ -2560,7 +2593,7 @@ void Nemochonk::gdp_layer(Block& B, int il, int n) {
     if (decode_fast) {
         nemochonk::gdp_gate_norm_q8(gdp_o_, gdp_gate_, fp(B.ssm_norm), gdp_out_, xq_hid_, 1, (int) h, (int) v,
                                     rms_eps_, st_);
-        lin(B.wo, gdp_out_, ao_, 1, xq_hid_);
+        if (!decode_mat1(B.wo, xq_hid_, ao_, st_)) lin(B.wo, gdp_out_, ao_, 1, xq_hid_);
     } else {
         nemochonk::gdp_gate_norm(gdp_o_, gdp_gate_, fp(B.ssm_norm), gdp_out_, n, (int) h, (int) v, rms_eps_, st_);
         lin(B.wo, gdp_out_, ao_, n);

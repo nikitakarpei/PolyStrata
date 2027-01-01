@@ -102,7 +102,8 @@ jobs:
           $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
           $mats = 'nvcc -std=c++20 -O2 --gpu-architecture sm_86 -Xcompiler "/std:c++20 /Zc:preprocessor /EHsc /DNOMINMAX" -Iengine/include -Iengine/third_party/ggml -Iengine/src/poly -Iengine/src/kernels/cuda -Iengine/src -o matstest.exe engine/src/poly/nemochonk_mats_test.cu engine/src/poly/nemochonk_mats.cu'
           $nvcc = 'nvcc -std=c++20 -O2 --gpu-architecture sm_86 -Xcompiler "/std:c++20 /Zc:preprocessor /EHsc /DNOMINMAX" -Iengine/include -Iengine/src/poly -Iengine/src/kernels/cuda -Iengine/src -o attn1test.exe engine/src/poly/nemochonk_attn1_test.cu engine/src/poly/nemochonk_attn1.cu engine/src/poly/nemochonk_kernels.cu'
-          Set-Content build.bat "@echo off`r`ncall `"$vs\VC\Auxiliary\Build\vcvars64.bat`"`r`n$mats`r`nif errorlevel 1 exit /b 1`r`n$nvcc"
+          $ends = 'nvcc -std=c++20 -O2 --gpu-architecture sm_86 -Xcompiler "/std:c++20 /Zc:preprocessor /EHsc /DNOMINMAX" -Iengine/include -Iengine/src/poly -Iengine/src/kernels/cuda -Iengine/src -o endstest.exe engine/src/poly/nemochonk_ends_test.cu engine/src/poly/nemochonk_ends.cu engine/src/poly/nemochonk_kernels.cu'
+          Set-Content build.bat "@echo off`r`ncall `"$vs\VC\Auxiliary\Build\vcvars64.bat`"`r`n$mats`r`nif errorlevel 1 exit /b 1`r`n$ends`r`nif errorlevel 1 exit /b 1`r`n$nvcc"
           cmd /c build.bat
           if ($LASTEXITCODE -ne 0) { throw "nvcc failed ($LASTEXITCODE)" }
       - uses: actions/upload-artifact@v4
@@ -111,5 +112,6 @@ jobs:
           path: |
             attn1test.exe
             matstest.exe
+            endstest.exe
           if-no-files-found: error
           retention-days: 7

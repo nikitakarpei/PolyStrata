@@ -4325,6 +4325,7 @@ protected:
     bool keep_replaying_ = false;                 ///< true during keep() snapshot replay run() (do not double-count)
     bool in_halves_ = false;                      ///< true only inside Engine::run()'s active two-halves loop
     std::vector<WinHostPick> h_win_picks_;        ///< deferred host-routed picks from window() until keep()
+    int64_t swaps_early_at_ = -1;                 ///< the position whose run() has had its swaps, or -1
     int last_kept_tokens_ = 0;                    ///< accepted token count from the last keep(), consumed by follow()
     DraftPrefillScale compute_engine_draft_prefill_scale() const noexcept;
     bool defer_gpu_window_picks(int n) const noexcept;

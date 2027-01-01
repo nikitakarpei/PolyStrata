@@ -195,6 +195,14 @@ private:
     size_t bell_done_ = 0;              ///< and in this token
     std::vector<int> bell_layers_;      ///< the layers with experts, in order
     std::vector<void*> bell_g_;
+    // STRATA_NEMO_BELL_TIME=1: where a queued token's time goes, by the card's clock.
+    static constexpr int kBellMarks = 7;
+    void bell_mark(int il, int point);
+    void bell_times();
+    unsigned long long* h_bell_t_ = nullptr;   ///< pinned: layers * kBellMarks
+    unsigned long long bell_t_end_ = 0;
+    double bell_ms_[12] = {};
+    int bell_t_tokens_ = 0;
     int latent_dim() const { return latent_; }
     bool gqa_layer_ok(const Layer& L) const;
 

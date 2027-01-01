@@ -1740,6 +1740,14 @@ __global__ void bell_take_kernel(const float* __restrict__ gpu_out, const int32_
     for (int d = tid; d < n; d += (int) blockDim.x) out[d] = out[d] + *(const volatile float*) (hy + d);
 }
 
+__global__ void bell_stamp_kernel(unsigned long long* at) {
+    unsigned long long t = 0;
+#if !defined(__HIPCC__)
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+#endif
+    *(volatile unsigned long long*) at = t;
+}
+
 constexpr int kIdxTile = 32;
 
 // One warp computes the combined 4-head score of keys from a shared 32-key tile: 4 groups of 8 lanes hold the four
@@ -3115,6 +3123,11 @@ void bell_ring(const int32_t* ids, const float* w, const void* const* slots, int
                int32_t* h_ids, float* h_w, float* hx, DecodeBell* bell, uint32_t* seq, void* stream) {
     bell_ring_kernel<<<1, 256, 0, (cudaStream_t) stream>>>(ids, w, slots, n_used, x, n, h_ids, h_w, hx, bell, seq);
     check_launch("bell_ring");
+}
+
+void bell_stamp(unsigned long long* at, void* stream) {
+    bell_stamp_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(at);
+    check_launch("bell_stamp");
 }
 
 void bell_take(const float* gpu_out, const int32_t* ids, const float* w, const void* const* slots, int n_used,

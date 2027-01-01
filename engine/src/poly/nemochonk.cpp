@@ -1153,7 +1153,7 @@ Nemochonk::~Nemochonk() {
     if (h_prompt_in_ev_) cudaEventDestroy((cudaEvent_t) h_prompt_in_ev_);
     if (h_dec_log_) hfree(h_dec_log_);
     if (h_dec_cpu_) hfree(h_dec_cpu_);
-    for (void* p : {h_bell_, (void*) h_bell_ids_, (void*) h_bell_w_, (void*) h_bell_slots_})
+    for (void* p : {h_bell_, (void*) h_bell_ids_, (void*) h_bell_w_, (void*) h_bell_slots_, (void*) h_bell_t_})
         if (p) hfree(p);
     if (h_prompt_in_) hfree(h_prompt_in_);
     if (h_prompt_out_) hfree(h_prompt_out_);
@@ -1775,9 +1775,67 @@ void Nemochonk::bell_init() {
     d_bell_seq_ = (uint32_t*) dmalloc(2 * sizeof(uint32_t), "nemochonk bell");
     ck(cudaMemset(d_bell_slots_, 0, places * sizeof(void*)), "nemochonk bell");
     ck(cudaMemset(d_bell_seq_, 0, 2 * sizeof(uint32_t)), "nemochonk bell");
+    if (env::env_flag_default("STRATA_NEMO_BELL_TIME", false, env::BoolParse::OneFirst)) {
+        h_bell_t_ = (unsigned long long*) hmalloc(layers_.size() * kBellMarks * sizeof(*h_bell_t_), "nemochonk bell");
+        std::memset(h_bell_t_, 0, layers_.size() * kBellMarks * sizeof(*h_bell_t_));
+    }
     std::fprintf(stderr, "strata-poly: nemochonk: STRATA_NEMO_BELL=%d: written tokens are queued ahead of the CPU\n",
                  bell_mode_);
 #endif
+}
+
+// A layer's points: 0 its start, 1 routed and rung, 2 mixed, 3 the shared expert or the dense block, 4 the experts in
+// VRAM, 5 the CPU's share taken, 6 its end.  A layer without experts has 0, 2 and 6.
+void Nemochonk::bell_mark(int il, int point) {
+    if (h_bell_t_) nemochonk::bell_stamp(h_bell_t_ + (size_t) il * kBellMarks + (size_t) point, st_);
+}
+
+// The token before this one, whose launches are all done; a line every 200 tokens.
+void Nemochonk::bell_times() {
+    enum { kRoute, kGdp, kAttn, kShared, kExperts, kTake, kEnd, kPlain, kBetween, kCpu };
+    unsigned long long last = 0;
+    const int end = std::min(hi_, n_layer_);
+    if (h_bell_t_[(size_t) lo_ * kBellMarks] == 0) return;
+    for (int il = lo_; il < end; ++il) {
+        const Block& B = blocks_[(size_t) il];
+        const unsigned long long* t = h_bell_t_ + (size_t) il * kBellMarks;
+        const auto ms = [&](int a, int b) { return (double) (long long) (t[b] - t[a]) * 1e-6; };
+        if (il == lo_) {
+            const double gap = (double) (long long) (t[0] - bell_t_end_) * 1e-6;
+            if (bell_t_end_ == 0 || gap > 50.0) {   // the first token of an answer
+                bell_t_end_ = h_bell_t_[(size_t) (end - 1) * kBellMarks + 6];
+                bell_ms_[kCpu] = 0.0;
+                return;
+            }
+            bell_ms_[kBetween] += gap;
+        } else {
+            bell_ms_[kEnd] += (double) (long long) (t[0] - last) * 1e-6;
+        }
+        last = t[6];
+        if (B.ffn != Ffn::kMoe) {
+            bell_ms_[kPlain] += ms(0, 6);
+            continue;
+        }
+        bell_ms_[kRoute] += ms(0, 1);
+        bell_ms_[B.mixer == Mixer::kGdp ? kGdp : kAttn] += ms(1, 2);
+        bell_ms_[kShared] += ms(2, 3);
+        bell_ms_[kExperts] += ms(3, 4);
+        bell_ms_[kTake] += ms(4, 5);
+        bell_ms_[kEnd] += ms(5, 6);
+    }
+    bell_t_end_ = last;
+    bell_ms_[10] += bell_ms_[kCpu];
+    bell_ms_[kCpu] = 0.0;
+    if (++bell_t_tokens_ < 200) return;
+    const double n = bell_t_tokens_;
+    std::fprintf(stderr,
+                 "nemo bell: ms a token: route %.3f gdp %.3f attn %.3f shared %.3f experts %.3f take %.3f end %.3f "
+                 "plain %.3f between %.3f | cpu %.3f\n",
+                 bell_ms_[kRoute] / n, bell_ms_[kGdp] / n, bell_ms_[kAttn] / n, bell_ms_[kShared] / n,
+                 bell_ms_[kExperts] / n, bell_ms_[kTake] / n, bell_ms_[kEnd] / n, bell_ms_[kPlain] / n,
+                 bell_ms_[kBetween] / n, bell_ms_[10] / n);
+    std::memset(bell_ms_, 0, sizeof(bell_ms_));
+    bell_t_tokens_ = 0;
 }
 
 bool Nemochonk::bell_usable() const {
@@ -1821,7 +1879,9 @@ void Nemochonk::bell_serve_ready() {
     while ((int32_t) (bell->passed - bell_seen_) > 0) {
         std::atomic_thread_fence(std::memory_order_acquire);
         if (bell_done_ >= bell_layers_.size()) throw std::runtime_error("nemochonk bell: a ring too many");
+        const double a0 = h_bell_t_ ? nemo_now_ms() : 0.0;
         bell_answer(bell_layers_[bell_done_++]);
+        if (h_bell_t_) bell_ms_[9] += nemo_now_ms() - a0;
         std::atomic_thread_fence(std::memory_order_release);
         bell->ack = ++bell_seen_;
     }
@@ -1858,6 +1918,7 @@ void Nemochonk::bell_head(int il) {
     Layer& L = layers_[(size_t) il];
     Block& B = blocks_[(size_t) il];
     const bool moe = B.ffn == Ffn::kMoe;
+    bell_mark(il, 0);
     nemochonk::hc3_pre_norm(r_, fp(B.hc_attn_read), fp(L.attn_norm), moe ? fp(B.hc_moe_read) : nullptr,
                             moe ? fp(B.ffn_pre_exp_norm) : nullptr, xn_, moe ? shortcut_ : nullptr, xq_, n_embd_, 1,
                             rms_eps_, st_, moe ? xq_short_ : nullptr);
@@ -1878,13 +1939,16 @@ void Nemochonk::bell_head(int il) {
                          h_bell_w_ + (size_t) il * (size_t) n_used_, h_dec_lat_, (nemochonk::DecodeBell*) h_bell_,
                          d_bell_seq_, st_);
     kernels::native_quantize_q8_1(dec_rl_lat_ + n_expert_, xq_lat_, latent_, 1, st_);
+    bell_mark(il, 1);
 }
 
 void Nemochonk::bell_tail(int il) {
     Layer& L = layers_[(size_t) il];
     Block& B = blocks_[(size_t) il];
+    bell_mark(il, 2);
     if (B.ffn == Ffn::kNone) {
         nemochonk::hc3_write(r_, fp(B.hc_attn_mix), fp(B.hc_attn_write), ao_, n_embd_, 1, st_);
+        bell_mark(il, 6);
         return;
     }
     nemochonk::hc3_write_ffn_norm(r_, fp(B.hc_attn_mix), fp(B.hc_attn_write), ao_, fp(B.hc_ffn_read), fp(L.ffn_norm),
@@ -1892,6 +1956,7 @@ void Nemochonk::bell_tail(int il) {
     if (B.ffn == Ffn::kDense) {
         dense_ffn(B, il, 1);
         nemochonk::hc3_write(r_, fp(B.hc_ffn_mix), fp(B.hc_ffn_write), fo_, n_embd_, 1, st_);
+        bell_mark(il, 6);
         return;
     }
     lin(L.sh_up, xn_, h_, 1, xq_);
@@ -1902,6 +1967,7 @@ void Nemochonk::bell_tail(int il) {
         nemochonk::sqrelu_q8_1(h_, xq_hid_, n_ff_shexp_, 16.0f, st_);
         lin(L.sh_down, h_, fo_, 1, xq_hid_);
     }
+    bell_mark(il, 3);
     const void* const* table = d_bell_slots_ + (size_t) il * (size_t) n_expert_;
     const kernels::MmvqIds up{table, d_bell_ids_, 0, xq_lat_, 0, n_used_, dec_hid_, (size_t) n_ff_expert_};
     kernels::native_mmvq_ids((int) L.gu_type, up, n_used_, latent_, n_ff_expert_, st_);
@@ -1909,16 +1975,20 @@ void Nemochonk::bell_tail(int il) {
     const kernels::MmvqIds down{table, d_bell_ids_, L.gu2(), dec_hid_q8_, kernels::native_q8_1_bytes(n_ff_expert_), 1,
                                 dec_out_, (size_t) latent_};
     kernels::native_mmvq_ids((int) L.d_type, down, n_used_, n_ff_expert_, latent_, st_);
+    bell_mark(il, 4);
     nemochonk::bell_take(dec_out_, d_bell_ids_, d_bell_w_, table, n_used_, h_dec_cpu_, (nemochonk::DecodeBell*) h_bell_,
                          d_bell_seq_, lat_cpu_dev_, latent_, st_);
+    bell_mark(il, 5);
     const float none = 0.f;
     if (!nemochonk::decode_moe_combine_latent_hc3(dec_out_, &none, 0, lat_cpu_dev_, fp(B.routed_norm), B.latent_up.p, r_,
                                                   fo_, fp(B.hc_ffn_mix), fp(B.hc_ffn_write), xq_lat_, n_embd_, latent_,
                                                   rms_eps_, st_))
         throw std::runtime_error("nemochonk bell: the epilogue does not take this shape");
+    bell_mark(il, 6);
 }
 
 void Nemochonk::bell_token() {
+    if (h_bell_t_) bell_times();
     if (dec_g_scratch_ != scratch_ || dec_g_state_ != state_) destroy_decode_graphs();
     // run() has settled the swaps: the places hold for the whole token, and the stream is idle.
     bool moved = false;

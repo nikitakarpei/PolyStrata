@@ -118,6 +118,9 @@ void bell_ring(const int32_t* ids, const float* w, const void* const* slots, int
 void bell_take(const float* gpu_out, const int32_t* ids, const float* w, const void* const* slots, int n_used,
                const float* hy, const DecodeBell* bell, const uint32_t* seq, float* out, int n, void* stream);
 
+/// *at (pinned) = the card's clock in ns when the launches before this one are done.
+void bell_stamp(unsigned long long* at, void* stream);
+
 /// Top-k routing of a prompt chunk's rows as Nemochonk::route() does it on the CPU: one warp a row, a pick is the
 /// largest sigmoid(logits) + bias (the smaller expert id on ties), its weight the sigmoid of that expert,
 /// normalized over the picks (at least min_sum) and scaled by w_scale when that is not 0.  n_expert is a multiple

@@ -169,8 +169,9 @@ const int mats_on = env::env_int_atoi_clamped("STRATA_NEMO_MATS", 0, 0, 3);
 // experts' up by lean().
 const int ends_on = env::env_int_atoi_clamped("STRATA_NEMO_ENDS", 0, 0, 7);
 // STRATA_NEMO_READ, for prompt calls: 1 a mixer's conv, recurrence and norm by gdp_read(), its input matrices by mats_read()
-// 2 in int8, 4 in 16 bits; 8 the experts by experts_read().  STRATA_NEMO_READ_SLICE: its tiles a slice, 0 its own choice.
-const int read_on = env::env_int_atoi_clamped("STRATA_NEMO_READ", 0, 0, 15);
+// 2 in int8, 4 in 16 bits; 8 the experts by experts_read(); 16 the router, as BF16
+// (STRATA_NEMO_ROUTE1 2), and the latents by mats_read().  STRATA_NEMO_READ_SLICE: its tiles a slice, 0 its own choice.
+const int read_on = env::env_int_atoi_clamped("STRATA_NEMO_READ", 0, 0, 31);
 const int read_slice = env::env_int_atoi_clamped("STRATA_NEMO_READ_SLICE", 0, 0, 64);
 // One decode row's matrices of one input in one launch: xq for the quantized ones, x for BF16.
 bool decode_mats(const DecodeMat* mats, int count, const float* x, const void* xq, void* stream) {
@@ -2410,8 +2411,15 @@ void Nemochonk::layer_head(Layer& L, int il, int n) {
         } else {
             // Queue router AND latent_down + pinned D2H before the mixer behind moe_ev_, so moe_ffn() never stalls
             // the GPU stream waiting for mixer + shared expert to finish before launching CPU experts and PCIe copies.
-            lin(Lm.gate_inp, shortcut_, rl_, n);
-            lin(B.latent_down, shortcut_, latent_in_, n);
+            const uint16_t* gate = (read_on & 16) && !d_bell_gate_.empty() ? d_bell_gate_[(size_t) il] : nullptr;
+            const nemochonk::ReadMat both[2] = {{(int) kTypeBF16, gate, n_expert_, rl_},
+                                                {(int) B.latent_down.type, B.latent_down.p, latent_, latent_in_}};
+            if (!gate || B.latent_down.scale != 1.0f ||   // no mixer has run yet: the place of the conv's output is free
+                !nemochonk::mats_read(both, 2, n_embd_, shortcut_, n, false, gdp_conv_,
+                                      (size_t) n * (size_t) gdp_channels_ * sizeof(float), read_slice, st_)) {
+                lin(Lm.gate_inp, shortcut_, rl_, n);
+                lin(B.latent_down, shortcut_, latent_in_, n);
+            }
             if (route_gpu_) {
                 nemochonk::moe_route(rl_, fp(B.probs_b_dev), d_route_ids_, d_route_w_, n, n_expert_, n_used_,
                                      kMinWeightSum, w_scale_, w_norm_ ? 1 : 0, st_);
@@ -2443,6 +2451,7 @@ void Nemochonk::layer_head(Layer& L, int il, int n) {
                 ck(cudaEventRecord((cudaEvent_t) moe_ev_, cs(st_)), "router");
                 h_prompt_in_async_ = false;
             }
+            if (ps) mark(13);
         }
     }
     if (B.mixer == Mixer::kGdp) {

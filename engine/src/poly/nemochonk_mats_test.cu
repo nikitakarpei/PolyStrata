@@ -297,6 +297,55 @@ void reads(const char* name, int k, int v, int q, int g, int rows) {
     for (auto& a : m) cudaFree((void*) a.w), cudaFree(a.y);
     cudaFree((void*) dx), cudaFree(work);
 }
+// The router and the latents of a layer with experts, against sums in double: how far apart, and the picks that change.
+void router() {
+    rng.seed(11);
+    const int n_in = 3072, rows = 2048, some = 128;
+    std::normal_distribution<float> d(0.f, 1.f);
+    std::vector<float> x((size_t) rows * n_in), q((size_t) n_in * 768);
+    for (auto& f : x) f = d(rng);
+    std::vector<uint16_t> gate((size_t) n_in * 512);
+    for (auto& g : gate) { const float f = d(rng); std::memcpy(&g, (const uint8_t*) &f + 2, 2); }
+    std::vector<uint8_t> down((size_t) n_in / 32 * 34 * 768);
+    for (size_t b = 0; b < q.size() / 32; ++b) {
+        const __half scale = __float2half(0.01f);
+        std::memcpy(&down[b * 34], &scale, 2);
+        for (int i = 0; i < 32; ++i) {
+            const int8_t v = (int8_t) ((int) (rng() % 255) - 127);
+            down[b * 34 + 2 + i] = (uint8_t) v, q[b * 32 + i] = v * __half2float(scale);
+        }
+    }
+    const float* dx = dev(x);
+    const ReadMat m[2] = {{30, dev(gate), 512, dev(std::vector<float>((size_t) rows * 512))}, {8, dev(down), 768, dev(std::vector<float>((size_t) rows * 768))}};
+    std::vector<uint8_t> room((size_t) rows * 16896 * 4);
+    void* work = dev(room);
+    bool took = mats_read(m, 2, n_in, dx, rows, false, work, room.size(), 0, nullptr);
+    const auto a = host(m[0].y, (size_t) rows * 512), b = host(m[1].y, (size_t) rows * 768);
+    double e[2] = {}, t[2] = {};
+    int moved = 0;
+    for (int r = 0; r < some; ++r) {
+        std::vector<std::pair<double, int>> want, got;
+        for (int o = 0; o < 512 + 768; ++o) {
+            double s = 0;
+            for (int i = 0; i < n_in; ++i) {
+                float w;
+                if (o < 512) { const uint32_t u = (uint32_t) gate[(size_t) o * n_in + i] << 16; std::memcpy(&w, &u, 4); }
+                else w = q[(size_t) (o - 512) * n_in + i];
+                s += (double) w * x[(size_t) r * n_in + i];
+            }
+            const double g = o < 512 ? a[(size_t) r * 512 + o] : b[(size_t) r * 768 + o - 512];
+            e[o >= 512] += (g - s) * (g - s), t[o >= 512] += s * s;
+            if (o < 512) want.push_back({-s, o}), got.push_back({-g, o});
+        }
+        std::sort(want.begin(), want.end()), std::sort(got.begin(), got.end());
+        for (int k = 0; k < 10; ++k) moved += std::none_of(want.begin(), want.begin() + 10, [&](const auto& w) { return w.second == got[k].second; });
+    }
+    const double far = std::sqrt(e[0] / t[0]), lat = std::sqrt(e[1] / t[1]);
+    const bool fine = took && far < 0.01 && lat < 0.01;
+    bad += !fine;
+    std::printf("reads router: apart %.5f, latents %.5f, %d of %d picks not the same | %.2f ms%s\n", far, lat, moved, some * 10,
+                timed_few([&] { mats_read(m, 2, n_in, dx, rows, false, work, room.size(), 0, nullptr); }) / 1e3, fine ? "" : " FAIL");
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -304,6 +353,7 @@ int main(int argc, char** argv) {
     if (cudaGetDeviceCount(&n) != cudaSuccess || n < 1) return std::puts("SKIP (no GPU)"), 77;
     if (argc > 1 && std::string(argv[1]) == "read") {
         order();
+        router();
         for (const int rows : {2048, 1024, 300}) reads("mixer 37", 21, 21, 21, 21, rows);
         reads("mixer 4", 22, 18, 18, 16, 2048), reads("mixer 18", 21, 21, 23, 21, 2048);
         return std::puts(bad ? "FAILED" : "PASSED"), bad != 0;

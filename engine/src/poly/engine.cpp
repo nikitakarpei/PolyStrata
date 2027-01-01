@@ -10829,10 +10829,16 @@ bool Engine::mind_card_vram(bool allow_grow, bool mid_gen) {
 // three rounds a call.  For the read the buffer grows to stage_wide_, which holds the layer, with VRAM the
 // expert cache gives up (its least used experts) when the card has not that much free; narrow_stage() gives it
 // back.  VRAM the card does not give leaves the buffer as it was.
+int Engine::read_card_packs() {
+    static const int packs = env::env_int_atoi_clamped("STRATA_POLY_READ_CARD_PACKS", 2, 2, 32);
+    return packs;
+}
+
 // A call of kStageRows rows or more needs the buffers lend_prompt() gave the expert cache: it takes the VRAM back,
 // the cache's least used experts first, and maps them again.  The products' work memory (work_map_) is lent from
 // the start, so the first prompt takes it here.
-size_t Engine::layout_prompt_buffers(int cap_rows, bool assign) {
+size_t Engine::layout_prompt_buffers(int cap_rows, bool assign, int packs) {
+    const int prev_packs = std::exchange(prompt_packs_, packs);
     cap_rows = std::clamp(cap_rows, std::min(rows_, kStageRows), std::max(rows_, 1));
     size_t cap_batch_floats = 0;
     if (two_scratch_) {
@@ -10849,8 +10855,10 @@ size_t Engine::layout_prompt_buffers(int cap_rows, bool assign) {
         scratch_ = prev_scratch;
         buf_rows_ = prev_buf_rows;
         scratch_at_ = prev_at;
+        if (!assign) prompt_packs_ = prev_packs;
         if (!assign && prev_scratch != nullptr) use_scratch(was_batch);
     }
+    if (!assign) prompt_packs_ = prev_packs;
     const size_t rr = (size_t) cap_rows * (size_t) n_used_;
     const bool custom_moe = custom_moe_in_head();
     const size_t rr_buf = custom_moe ? 0 : rr;
@@ -10913,7 +10921,7 @@ size_t Engine::reclaimable_cache_headroom() {
     return (size_t) std::min<uint64_t>(room, (uint64_t) SIZE_MAX);
 }
 
-void Engine::take_prompt(int need_rows) {
+void Engine::take_prompt(int need_rows, int packs) {
     finish_async_loan_return(true);
 #if defined(STRATA_GPU_METAL)
     const int target_rows = metal_scratch_target_rows(need_rows);
@@ -10951,10 +10959,13 @@ void Engine::take_prompt(int need_rows) {
             want_rows = std::clamp((need_rows + 255) / 256 * 256, std::min(rows_, 256), rows_);
         if (!prompt_lent_ && prompt_cap_rows_ > want_rows) want_rows = prompt_cap_rows_;
     }
-    const size_t want_bytes = prompt_lends_ ? layout_prompt_buffers(want_rows, false) : prompt_bytes_;
+    int want_packs = packs > read_card_packs() ? 2 : std::max(packs, 2);   // a longer read has its rows in RAM
+    if (!prompt_lent_) want_packs = std::max(want_packs, prompt_packs_);
+    const size_t want_bytes = prompt_lends_ ? layout_prompt_buffers(want_rows, false, want_packs) : prompt_bytes_;
+    const bool other_layout = prompt_cap_rows_ != want_rows || prompt_packs_ != want_packs;
     const bool need_prompt = prompt_lends_ && (prompt_lent_ || prompt_map_.mapped < want_bytes);
     if (!need_prompt && !work_lent_) {
-        if (prompt_lends_ && prompt_cap_rows_ != want_rows) layout_prompt_buffers(want_rows, true);
+        if (prompt_lends_ && other_layout) layout_prompt_buffers(want_rows, true, want_packs);
         if (two_scratch_ && !prompt_scratch_) use_scratch(true);
         return;
     }
@@ -11008,7 +11019,7 @@ void Engine::take_prompt(int need_rows) {
             prompt_lent_ = false;
             on_prompt_mapped();
         }
-        if (prompt_lends_ && prompt_cap_rows_ != want_rows) layout_prompt_buffers(want_rows, true);
+        if (prompt_lends_ && other_layout) layout_prompt_buffers(want_rows, true, want_packs);
         if (work_lent_) {
             if (work_map_.mapped < work_bytes_)
                 vmm_map(work_map_, work_bytes_, SIZE_MAX, "the prompt products' work memory");
@@ -16770,19 +16781,15 @@ void Engine::ensure_nvfp4_grp_buffers() {
 #endif
 }
 
-// The packs whose rows read() keeps on the card between layers; a longer read takes them through RAM in every layer.
-static int read_card_packs() {
-    static const int packs = env::env_int_atoi_clamped("STRATA_POLY_READ_CARD_PACKS", 2, 2, 32);
-    return packs;
-}
-
 void Engine::shared_scratch() {
     const size_t n = (size_t) buf_rows_, e = n * n_embd_;
     const size_t ff = n * std::max({n_ff_, n_ff_shexp_, 2 * n_ff_exp_});
     const size_t card_ff =
         n_ff_exp_ > 0 ? std::max(ff, (size_t) card_rows() * 2 * (size_t) n_ff_exp_) : ff;
-    // the draft block works in it too (draft_input()); read() keeps two calls' rows in it
-    r_ = fbuf(std::max(streams(), draft_ ? 3 : 1) * (size_t) (read_rows_ > rows_ ? read_card_packs() : 1) * n * n_embd_);
+    // the draft block works in it too (draft_input()); read() keeps at least two calls' rows in it, and the layout of
+    // a few tokens never moves: recorded graphs hold its addresses
+    const int packs = read_rows_ <= rows_ ? 1 : buf_rows_ >= kStageRows ? prompt_packs_ : 2;
+    r_ = fbuf(std::max(streams(), draft_ ? 3 : 1) * (size_t) packs * n * n_embd_);
     cur_ = fbuf(e);
     xn_ = fbuf(e);
     ao_ = fbuf(e);
@@ -16830,6 +16837,8 @@ void Engine::alloc() {
     const size_t read_cap = kReadBytes;
 #endif
     read_rows_ = compute_read_rows(rows_, opt_.max_context, r_bytes, read_cap);
+    if (read_card_packs() > 2)   // a longer prompt is several reads, each one's rows on the card; one pack is for the marks' cuts
+        read_rows_ = std::min(read_rows_, (read_card_packs() - 1) * rows_);
     init_state_layout();
     rec_n_ = recurrent_floats();
     rec_dev_n_ = recurrent_device_floats();
@@ -30828,7 +30837,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
     if (!short_no_stage_read) {
         if (opt_.prefill_cache_bias > 0.f && all >= moe_stage_min_rows()) sync_prefill_bias();
         if (all >= moe_stage_min_rows() || (n_co > 0 && two_scratch_ && (!prompt_scratch_ || buf_rows_ < rows_)))
-            take_prompt(prompt_need);
+            take_prompt(prompt_need, (all + rows_ - 1) / rows_);
     }
     for (const Image& im : images_)
         if (im.at < pos_ + n && im.at + im.n > pos_)
@@ -31363,11 +31372,13 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
 #endif
         return ok;
     }
+    if (prompt_lends_ && !prompt_lent_ && n_packs > prompt_packs_ && n_packs <= read_card_packs())
+        take_prompt(rows_, n_packs);   // the marks cut the read into more packs
     const size_t e_row = (size_t) n_embd_, r_row = (size_t) streams() * e_row, r_bytes = r_row * sizeof(float);
     const size_t part = (size_t) std::max(streams(), draft_ ? 3 : 1) * (size_t) buf_rows_ * e_row;   // a call's rows of r_
     float* const r0 = r_;
     const int64_t pos0 = pos_;
-    const bool host = n_packs > read_card_packs();
+    const bool host = n_packs > prompt_packs_;
 #if defined(STRATA_GPU_METAL)
     const bool all_single_pack = std::all_of(packs_.begin(), packs_.end(), [](const Pack& pk) { return pk.n == 1; });
     const bool agg_base_ok =

@@ -3283,6 +3283,7 @@ protected:
     size_t prompt_bytes_ = 0;
     size_t prompt_cut_ = 0;
     int prompt_cap_rows_ = 0;
+    int prompt_packs_ = read_card_packs();   ///< the packs r_ holds in the prompt's layout
     int prompt_q_max_ = 256;
     bool prompt_mixed_tiles_ = false;
     bool prompt_init_mapped_ = false;
@@ -3294,9 +3295,12 @@ protected:
     /// What take_prompt()'s cut of the expert cache gave up beyond the work memory's share (whole pieces).
     size_t work_over_ = 0;
     bool work_lent_ = false;
-    size_t layout_prompt_buffers(int cap_rows, bool assign);
+    size_t layout_prompt_buffers(int cap_rows, bool assign, int packs);
     size_t reclaimable_cache_headroom();
-    void take_prompt(int need_rows = 0);
+    /// `packs`: how many packs' rows r_ has to hold, for a read that keeps them on the card (read_card_packs()).
+    void take_prompt(int need_rows = 0, int packs = 2);
+    /// The most packs of a read whose rows stay on the card between layers; a longer one's go through RAM in each.
+    static int read_card_packs();
     void lend_prompt();
     /// The scratch in two layouts (scratch_layouts()): one for a call of fewer than kStageRows tokens, which stays,
     /// and one for a prompt's batch, which is part of prompt_map_ and lent with it.  use_scratch(true) gives the

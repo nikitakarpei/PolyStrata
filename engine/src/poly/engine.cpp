@@ -24666,6 +24666,7 @@ void Engine::trim_step_graphs(size_t keep, bool all) {
 
 // n tokens from pos() through every layer.  The sequence is not longer for it: the caller says by how much.
 void Engine::run(const int32_t* tokens, int n) {
+    bell_engine_cpu[1] = bell_engine_cpu[2] = bell_engine_cpu[3] = bell_now();
     eval_aborted_ = false;
     full_graph_synced_ = false;
 #if defined(STRATA_GPU_METAL)
@@ -24729,6 +24730,7 @@ void Engine::run(const int32_t* tokens, int n) {
     // follow() above takes the arrivals it finds, so the freeze only has to keep the later ones from asking.
     // lock_loop()'s copies are not waited for: until one is the mirror's, its expert is read from the mapping, and a
     // card_far_ call that routes to it goes to the host.
+    bell_engine_cpu[2] = bell_now();
     lock_settle();
     const int follow_written =
         keep_replaying_ ? 0 : compute_follow_decay_tokens(windowed_, n, moe_stage_min_rows(), last_kept_tokens_);
@@ -24748,6 +24750,7 @@ void Engine::run(const int32_t* tokens, int n) {
             follow(follow_written);
         }
     }
+    bell_engine_cpu[3] = bell_now();
     if (!keep_replaying_) last_kept_tokens_ = 0;
     tok_ = tokens;
     const size_t e_row = (size_t) n_embd_, r_row = (size_t) streams() * e_row;
@@ -30480,6 +30483,7 @@ void Engine::eval(const int32_t* tokens, int n, bool want_logits) {
             }
             lin(output_, h + (size_t) (m - 1) * n_embd_, logits_, 1, out_xq);
             finish_logits(logits_, 1);
+            if (bell_engine_marks) nemochonk::bell_stamp(bell_engine_marks, st_);
             if (picks) {   // the lowest id of the largest score, as most_likely() picks it
                 likeliest(logits_, n_vocab_, d_picks_, st_);
                 if (!uma_picks)
@@ -30498,16 +30502,21 @@ void Engine::eval(const int32_t* tokens, int n, bool want_logits) {
                                cs(st_)),
                "logits");
         };
+        const auto timed_tail = [&] {
+            tail();
+            if (bell_engine_marks) nemochonk::bell_stamp(bell_engine_marks + 1, st_);
+        };
         if (replay) {
             void*& graph = picks ? (keep_logits ? tail_picks_logits_ : tail_picks_) : (use_topk ? tail_topk_ : tail_);
-            if (!graph) graph = record(tail);
+            if (!graph) graph = record(timed_tail);
             if (graph) launch_graph(graph, "logits graph");
         } else {
-            tail();
+            timed_tail();
         }
         const bool folded_use = (want_logits && n == 1) ? queue_fold_use() : false;
         if (want_logits) {
             sync_st("eval");
+            bell_engine_cpu[0] = bell_now();
             eval_topk_active_ = use_topk;
             if (uma_picks) h_picks_[0] = uma_picks[0];
         }

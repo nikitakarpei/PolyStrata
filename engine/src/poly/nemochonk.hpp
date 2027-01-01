@@ -13,10 +13,20 @@
 
 #include <cstdint>
 #include <memory>
+#include <chrono>
 #include <functional>
 #include <vector>
 
 namespace strata::poly {
+
+// STRATA_NEMO_BELL_TIME: what the engine marks around a token: the card's clock after the output matrix and after the
+// choice; the host's when the scores are there, when run() starts, and around the swaps.
+namespace nemochonk { void bell_stamp(unsigned long long* at, void* stream); }
+inline unsigned long long* bell_engine_marks = nullptr;
+inline double bell_engine_cpu[4] = {};
+inline double bell_now() {
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
 
 class Nemochonk final : public Engine {
 public:
@@ -196,12 +206,14 @@ private:
     std::vector<int> bell_layers_;      ///< the layers with experts, in order
     std::vector<void*> bell_g_;
     // STRATA_NEMO_BELL_TIME=1: where a queued token's time goes, by the card's clock.
-    static constexpr int kBellMarks = 7;
+    static constexpr int kBellMarks = 14;
     void bell_mark(int il, int point);
     void bell_times();
     unsigned long long* h_bell_t_ = nullptr;   ///< pinned: layers * kBellMarks
     unsigned long long bell_t_end_ = 0;
     double bell_ms_[12] = {};
+    double bell_fine_[16] = {};
+    double bell_cpu_start_ = 0.0;
     int bell_t_tokens_ = 0;
     int latent_dim() const { return latent_; }
     bool gqa_layer_ok(const Layer& L) const;

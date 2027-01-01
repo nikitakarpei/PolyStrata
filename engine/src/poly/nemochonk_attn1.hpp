@@ -20,9 +20,12 @@ constexpr int kAttn1MaxIn = 4096;
 /// work: 640 floats.
 void attn1_inputs(const Attn1Inputs& in, int n_in, float eps, float* work, void* stream);
 
+/// idx_score4() for one row: the scores of keys 0 to n.
+void attn1_score(const float* q, const float* w, const uint16_t* keys, float* score, int n, float wscale, void* stream);
+
 /// The n_top highest of n scores (the lower place first among equals), as ascending places.  n > n_top.
 /// From kAttn1Long scores on in more launches, when work holds 4 n + 7000 floats and n / 1024 more.
-constexpr int kAttn1Long = 32768;
+constexpr int kAttn1Long = 49152;
 void attn1_select(const float* score, int n, int32_t* sel, int n_top, float* work, size_t work_floats, void* stream);
 
 /// attend() for one row of 16 heads x 256 values over a Q8_0 cache with one KV head.  sel null: the places below n_keys.

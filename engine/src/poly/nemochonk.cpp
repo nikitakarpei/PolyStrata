@@ -2715,7 +2715,10 @@ void Nemochonk::attn_layer(Block& B, int il, int n, int64_t pos) {
         for (int r0 = dense; r0 < n;) {
             const int c = std::min(score_rows_, n - r0);
             static const bool idx4_on = env::env_flag_default("STRATA_NEMO_IDX4", true);
-            if (idx_heads_ == 4 && idx_dim_ == 128 && idx4_on) {
+            if ((attn1 & 2) && idx_heads_ == 4 && idx_dim_ == 128) {
+                nemochonk::attn1_score(idx_q_, idx_w_, B.idx_keys, score_, (int) pos + 1,
+                                       1.0f / sqrtf((float) (idx_dim_ * idx_heads_)), st_);
+            } else if (idx_heads_ == 4 && idx_dim_ == 128 && idx4_on) {
                 nemochonk::idx_score4(idx_q_ + (size_t) r0 * (size_t) idx_heads_ * (size_t) idx_dim_,
                                       idx_w_ + (size_t) r0 * (size_t) idx_heads_, B.idx_keys, score_,
                                       opt_.max_context, c, pos + r0, 1.0f / sqrtf((float) (idx_dim_ * idx_heads_)),

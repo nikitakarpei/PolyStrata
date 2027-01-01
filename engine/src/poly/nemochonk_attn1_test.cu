@@ -158,6 +158,31 @@ void select(int n, int kind) {
     cudaFree(ds), cudaFree(d), cudaFree(work);
 }
 
+void score(int n) {
+    const auto q = noise(4 * 128, 1.f), w = noise(4, 1.f);
+    std::vector<uint16_t> keys;
+    std::vector<float> kf;
+    for (float v : noise((size_t) n * 128, 1.f)) keys.push_back(__half_as_ushort(__float2half(v))), kf.push_back(__half2float(__float2half(v)));
+    std::vector<double> want(n, 0.0);
+    for (int k = 0; k < n; ++k)
+        for (int h = 0; h < 4; ++h) {
+            double d = 0;
+            for (int i = 0; i < 128; ++i) d += (double) q[h * 128 + i] * kf[(size_t) k * 128 + i];
+            want[k] += std::max(d, 0.0) * w[h] / 22.6;
+        }
+    const float *dq = dev(q), *dw = dev(w);
+    const uint16_t* dk = dev(keys);
+    float* out = dev(std::vector<float>(n));
+    char name[64];
+    std::snprintf(name, sizeof name, "score %d", n);
+    attn1_score(dq, dw, dk, out, n, 1.f / 22.6f, nullptr);
+    double e = worst(host(out, n), want);
+    check(name, e < 1e-5, e);
+    timed(name, [&] { attn1_score(dq, dw, dk, out, n, 1.f / 22.6f, nullptr); });
+    timed("  the old one", [&] { idx_score4(dq, dw, dk, out, n, 1, n - 1, 1.f / 22.6f, nullptr); });
+    cudaFree((void*) dk);
+}
+
 void look(int n_keys, int held, bool picked) {
     const auto q = noise(16 * 256, 1.f);
     std::vector<int8_t> kc((size_t) held * 256), vc(kc.size());
@@ -287,7 +312,8 @@ int main() {
     inputs();
     route(false), route(true);
     for (int k = 0; k < 4; ++k)
-        for (int m : {2049, 20000, 32768, 40001, 117000, 160000}) select(m, k);
+        for (int m : {2049, 20000, 40001, 49152, 64000, 117000, 160000}) select(m, k);
+    for (int m : {2049, 20001, 117000}) score(m);
     for (int m : {1, 7, 100, 430, 2048}) look(m, m, false);
     look(2048, 20000, true);
     std::printf("%s\n", bad ? "FAILED" : "PASSED");

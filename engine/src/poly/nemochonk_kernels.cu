@@ -1720,13 +1720,18 @@ __global__ void bell_ring_kernel(const int32_t* __restrict__ ids, const float* _
 }
 
 // moe_route_kernel() for one row, bell_ring_kernel() and the latent's Q8_1 in one block of 512 threads: a thread an
-// expert, which counts the experts before it.
+// expert.  The n_used-th highest of the 16 warps' best is a bound that at least n_used experts reach; those that do
+// count which of them come before them.
 __global__ void __launch_bounds__(512) bell_route_kernel(
     const float* __restrict__ logits, const float* __restrict__ bias, int32_t* __restrict__ ids, float* __restrict__ ws,
     int n_expert, int n_used, float min_sum, float w_scale, int norm, const void* const* __restrict__ slots,
     const float* __restrict__ x, int n, void* __restrict__ xq, int32_t* h_ids, float* h_w, float* hx, DecodeBell* bell,
     uint32_t* seq) {
-    __shared__ float pick[512];
+    __shared__ float some[512];
+    __shared__ int some_id[512];
+    __shared__ float best[16];
+    __shared__ float bound;
+    __shared__ int n_some;
     __shared__ float top_w[16];
     __shared__ int top_id[16];
     __shared__ int miss;
@@ -1736,14 +1741,28 @@ __global__ void __launch_bounds__(512) bell_route_kernel(
         p = 1.0f / (1.0f + expf(-logits[tid]));
         mine = p + (bias ? bias[tid] : 0.0f);
     }
-    pick[tid] = mine;
+    const float wb = warp_max(mine);
+    if ((tid & 31) == 0) best[tid >> 5] = wb;
+    if (tid == 0) n_some = 0, bound = -INFINITY;
     __syncthreads();
-    int rank = tid < n_expert ? 0 : n_used;
-    for (int j = 0; j < n_expert && rank < n_used; j += 8) {
+    if (tid < 16) {
+        int above = 0;
 #pragma unroll
-        for (int i = 0; i < 8; ++i) rank += pick[j + i] > mine || (pick[j + i] == mine && j + i < tid);
+        for (int i = 0; i < 16; ++i) above += best[i] > best[tid] || (best[i] == best[tid] && i < tid);
+        if (above == n_used - 1) bound = best[tid];
     }
-    if (rank < n_used) top_id[rank] = tid, top_w[rank] = p;
+    __syncthreads();
+    const bool in = tid < n_expert && mine >= bound;
+    if (in) {
+        const int at = atomicAdd(&n_some, 1);
+        some[at] = mine, some_id[at] = tid;
+    }
+    __syncthreads();
+    if (in) {
+        int rank = 0;
+        for (int i = 0; i < n_some; ++i) rank += some[i] > mine || (some[i] == mine && some_id[i] < tid);
+        if (rank < n_used) top_id[rank] = tid, top_w[rank] = p;
+    }
     __syncthreads();
     if (tid == 0) {
         float sum = 0.0f;

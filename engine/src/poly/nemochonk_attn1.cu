@@ -15,6 +15,7 @@ constexpr int kW = 32;
 constexpr int kHeads = 16, kDim = 256, kSplits = 32, kSplitWarps = 8;
 constexpr int kSelect = 1024;
 constexpr int kInThreads = 256, kStoreThreads = 17 * 32;
+constexpr int kScoreKeys = 8;   // keys a warp
 constexpr int kPart = 1024, kTopBins = 2048;   // select's long way: a block's scores, and the bins of its first look
 
 void launched(const char* what) {
@@ -106,7 +107,46 @@ __global__ void inputs_store_kernel(const Attn1Inputs in, const float* __restric
     }
 }
 
-// ---- the indexer's picks ---------------------------------------------------
+// ---- the indexer's scores and picks ----------------------------------------
+
+// score[k] = sum over four heads of relu(q_h . key_k) * w_h * wscale.  A warp takes eight keys, two at a time.
+__global__ void __launch_bounds__(256) score_kernel(const float* __restrict__ q, const float* __restrict__ w,
+                                                    const uint16_t* __restrict__ keys, float* __restrict__ score, int n,
+                                                    float wscale) {
+    const int lane = (int) threadIdx.x & 31, warp = (int) threadIdx.x >> 5;
+    const int first = ((int) blockIdx.x * 8 + warp) * kScoreKeys;
+    float4 qh[4];
+    float wh[4];
+#pragma unroll
+    for (int h = 0; h < 4; ++h) qh[h] = reinterpret_cast<const float4*>(q)[h * 32 + lane], wh[h] = w[h] * wscale;
+    const uint2* k2 = reinterpret_cast<const uint2*>(keys);
+    for (int k = first; k < first + kScoreKeys && k < n; k += 2) {
+        const bool two = k + 1 < n;
+        const uint2 a = k2[(size_t) k * 32 + lane], b = k2[(size_t) (two ? k + 1 : k) * 32 + lane];
+        const float a0 = h2f((uint16_t) a.x), a1 = h2f((uint16_t) (a.x >> 16)), a2 = h2f((uint16_t) a.y), a3 = h2f((uint16_t) (a.y >> 16));
+        const float b0 = h2f((uint16_t) b.x), b1 = h2f((uint16_t) (b.x >> 16)), b2 = h2f((uint16_t) b.y), b3 = h2f((uint16_t) (b.y >> 16));
+        float da[4], db[4];
+#pragma unroll
+        for (int h = 0; h < 4; ++h) {
+            da[h] = qh[h].x * a0 + qh[h].y * a1 + qh[h].z * a2 + qh[h].w * a3;
+            db[h] = qh[h].x * b0 + qh[h].y * b1 + qh[h].z * b2 + qh[h].w * b3;
+        }
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1)
+#pragma unroll
+            for (int h = 0; h < 4; ++h) {
+                da[h] += __shfl_xor_sync(0xffffffffu, da[h], o, kW);
+                db[h] += __shfl_xor_sync(0xffffffffu, db[h], o, kW);
+            }
+        if (lane == 0) {
+            float sa = 0.0f, sb = 0.0f;
+#pragma unroll
+            for (int h = 0; h < 4; ++h) sa += fmaxf(da[h], 0.0f) * wh[h], sb += fmaxf(db[h], 0.0f) * wh[h];
+            score[k] = sa;
+            if (two) score[k + 1] = sb;
+        }
+    }
+}
 
 __device__ __forceinline__ uint32_t key_of(float s) {
     const uint32_t b = __float_as_uint(s + 0.0f);
@@ -357,6 +397,13 @@ void attn1_inputs(const Attn1Inputs& in, int n_in, float eps, float* work, void*
     launched("attn1_inputs");
     inputs_store_kernel<<<1, kStoreThreads, 0, (cudaStream_t) stream>>>(in, work, eps);
     launched("attn1_inputs store");
+}
+
+void attn1_score(const float* q, const float* w, const uint16_t* keys, float* score, int n, float wscale, void* stream) {
+    if (n <= 0) return;
+    score_kernel<<<(unsigned) ((n + 8 * kScoreKeys - 1) / (8 * kScoreKeys)), 256, 0, (cudaStream_t) stream>>>(
+        q, w, keys, score, n, wscale);
+    launched("attn1_score");
 }
 
 void attn1_select(const float* score, int n, int32_t* sel, int n_top, float* work, size_t work_floats, void* stream) {

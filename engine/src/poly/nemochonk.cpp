@@ -1000,9 +1000,8 @@ void Nemochonk::alloc_caches() {
         win_hid_q8_ = dmalloc(wslots * kernels::native_q8_1_bytes(n_ff_expert_), "nemochonk win hid q8");
         win_out_ = (float*) dmalloc(wslots * (size_t) latent_ * sizeof(float), "nemochonk win out");
         win_cpu_dev_ = (float*) dmalloc((size_t) kWinMaxRows * (size_t) latent_ * sizeof(float), "nemochonk win cpu");
-        // twice: the cached experts' routes, then the sent ones'
-        h_win_tok_off_ = (int32_t*) hmalloc((size_t) (kWinMaxRows + 1) * 2 * sizeof(int32_t), "nemochonk win tok off h");
-        d_win_tok_off_ = (int32_t*) dmalloc((size_t) (kWinMaxRows + 1) * 2 * sizeof(int32_t), "nemochonk win tok off d");
+        h_win_tok_off_ = (int32_t*) hmalloc((size_t) (kWinMaxRows + 1) * sizeof(int32_t), "nemochonk win tok off h");
+        d_win_tok_off_ = (int32_t*) dmalloc((size_t) (kWinMaxRows + 1) * sizeof(int32_t), "nemochonk win tok off d");
         const size_t max_w = (size_t) kWinMaxRows * (size_t) std::max(1, n_used_);
         h_win_w_ = (float*) hmalloc(max_w * sizeof(float), "nemochonk win w h");
         d_win_w_ = (float*) dmalloc(max_w * sizeof(float), "nemochonk win w d");
@@ -1144,13 +1143,6 @@ void Nemochonk::alloc_caches() {
                     }
                 }
             }
-        }
-    }
-    if (!win_send_mem_ && win_hid_ && gqa_copy_bounce_) {
-        win_send_ = env::env_int_atoi_clamped("STRATA_NEMO_WIN_SEND", 0, 0, 32);
-        if (win_send_ > 0) {
-            win_send_mem_ = dmalloc((size_t) win_send_ * gqa_slot_stride_, "nemochonk win sent experts");
-            win_send_out_ = (float*) dmalloc((size_t) kWinMaxRows * (size_t) latent_ * sizeof(float), "nemochonk win sent out");
         }
     }
     caches_ready_ = true;
@@ -3218,29 +3210,6 @@ void Nemochonk::moe_ffn(const Block& B, int il, int n) {
         }
         if (pmode) nemo_prof_add(13, nemo_now_ms() - rt0);
 
-        // An upload takes about as long as the CPU's share of two to four experts, so at most a quarter goes.
-        win_sent_.clear();
-        if (win_send_ > 0 && gqa_layer_ok(L)) {
-            win_miss_.assign(ne, 0);
-            int missing = 0;
-            for (size_t i = 0; i < win_ids_.size(); ++i) {
-                const int e = win_ids_[i];
-                if (e < 0 || e >= n_expert_ || win_w_[i] == 0.f || L.slot[(size_t) e]) continue;
-                if (++win_miss_[(size_t) e] == 1) ++missing;
-                if (win_miss_[(size_t) e] == 2) win_sent_.push_back(e);
-            }
-            std::sort(win_sent_.begin(), win_sent_.end(), [&](int a, int b) {
-                const int ua = win_miss_[(size_t) a], ub = win_miss_[(size_t) b];
-                return ua != ub ? ua > ub : a < b;
-            });
-            win_sent_.resize(std::min({win_sent_.size(), (size_t) win_send_, (size_t) missing / 4}));
-        }
-        const auto sent_at = [&](int e) -> const uint8_t* {
-            for (size_t i = 0; i < win_sent_.size(); ++i)
-                if (win_sent_[i] == e) return (const uint8_t*) win_send_mem_ + i * gqa_slot_stride_;
-            return nullptr;
-        };
-
         win_cid_.clear();
         win_crow_.clear();
         prompt_ce_.clear();
@@ -3260,8 +3229,6 @@ void Nemochonk::moe_ffn(const Block& B, int il, int n) {
                     h_win_w_[total_gpu] = w;
                     ++total_gpu;
                     ++stats_.gpu_experts;
-                } else if (sent_at(e)) {
-                    ++stats_.gpu_experts;   // below, after the cached ones
                 } else {
                     CpuExpert c{};
                     c.gate = c.up = L.exp_gate + (size_t) e * L.gu_stride;
@@ -3274,36 +3241,22 @@ void Nemochonk::moe_ffn(const Block& B, int il, int n) {
             }
             h_win_tok_off_[t + 1] = total_gpu;
         }
-        int32_t* const h_sent_off = h_win_tok_off_ + kWinMaxRows + 1;
-        int total_sent = 0;
-        h_sent_off[0] = 0;
-        for (int t = 0; t < n; ++t) {
-            for (int k = 0; k < n_used_ && !win_sent_.empty(); ++k) {
-                const size_t i = (size_t) t * (size_t) n_used_ + (size_t) k;
-                const int e = win_ids_[i];
-                if (e < 0 || e >= n_expert_ || win_w_[i] == 0.f || !sent_at(e)) continue;
-                win_cid_.push_back(e);
-                win_crow_.push_back(t);
-                h_win_w_[total_gpu + total_sent++] = win_w_[i];
-            }
-            h_sent_off[t + 1] = total_sent;
-        }
-        // The `total` routes from `first` on in win_cid_, win_crow_ and h_win_w_, with the rows' bounds in h_off: each
-        // row's weighted sum into `out`.
-        const auto on_card = [&](int first, int total, const int32_t* h_off, int32_t* d_off, float* out, auto&& at) {
-            ck(cudaMemcpyAsync(d_off, h_off, (size_t) (n + 1) * sizeof(int32_t), cudaMemcpyHostToDevice, cs(st_)),
+        const double g0 = pmode ? nemo_now_ms() : 0.0;
+        if (total_gpu > 0) {
+            ck(cudaMemcpyAsync(d_win_tok_off_, h_win_tok_off_, (size_t) (n + 1) * sizeof(int32_t),
+                               cudaMemcpyHostToDevice, cs(st_)),
                "win moe off");
-            ck(cudaMemcpyAsync(d_win_w_ + first, h_win_w_ + first, (size_t) total * sizeof(float),
+            ck(cudaMemcpyAsync(d_win_w_, h_win_w_, (size_t) total_gpu * sizeof(float),
                                cudaMemcpyHostToDevice, cs(st_)),
                "win moe w");
             const size_t q8_lat = kernels::native_q8_1_bytes(latent_);
             const size_t q8_hid = kernels::native_q8_1_bytes(n_ff_expert_);
             int t_first = 0;
             while (t_first < n) {
-                const int slot_base = h_off[t_first];
+                const int slot_base = h_win_tok_off_[t_first];
                 int t_end = t_first + 1;
-                while (t_end < n && (h_off[t_end + 1] - slot_base) <= kernels::kMmvqSlotsMax) ++t_end;
-                const int nc = h_off[t_end] - slot_base;
+                while (t_end < n && (h_win_tok_off_[t_end + 1] - slot_base) <= kernels::kMmvqSlotsMax) ++t_end;
+                const int nc = h_win_tok_off_[t_end] - slot_base;
                 if (nc > 0) {
                     kernels::MmvqSlots up{}, down{};
 #if !defined(STRATA_USE_HIP)
@@ -3312,9 +3265,9 @@ void Nemochonk::moe_ffn(const Block& B, int il, int n) {
                     down.lanes = lanes_on;
 #endif
                     for (int j = 0; j < nc; ++j) {
-                        const int e = win_cid_[(size_t) (first + slot_base + j)];
-                        const int row = win_crow_[(size_t) (first + slot_base + j)];
-                        up.w[j] = at(e);
+                        const int e = win_cid_[(size_t) (slot_base + j)];
+                        const int row = win_crow_[(size_t) (slot_base + j)];
+                        up.w[j] = L.slot[(size_t) e];
                         up.x[j] = (const uint8_t*) xq_lat_win_ + (size_t) row * q8_lat;
                         up.y[j] = win_hid_ + (size_t) j * (size_t) n_ff_expert_;
                     }
@@ -3326,8 +3279,8 @@ void Nemochonk::moe_ffn(const Block& B, int il, int n) {
                                                  st_);
                     nemochonk::sqrelu_q8_1(win_hid_, win_hid_q8_, nc * n_ff_expert_, 16.0f, st_);
                     for (int j = 0; j < nc; ++j) {
-                        const int e = win_cid_[(size_t) (first + slot_base + j)];
-                        down.w[j] = (const uint8_t*) at(e) + L.gu2();
+                        const int e = win_cid_[(size_t) (slot_base + j)];
+                        down.w[j] = (const uint8_t*) L.slot[(size_t) e] + L.gu2();
                         down.x[j] = (const uint8_t*) win_hid_q8_ + (size_t) j * q8_hid;
                         down.y[j] = win_out_ + (size_t) j * (size_t) latent_;
                     }
@@ -3338,15 +3291,10 @@ void Nemochonk::moe_ffn(const Block& B, int il, int n) {
                             kernels::native_mmvq((int) L.d_type, down.w[j], down.x[j], down.y[j], n_ff_expert_,
                                                  latent_, 1, st_);
                 }
-                nemochonk::win_moe_combine(win_out_, d_off, d_win_w_ + first, t_first, t_end - t_first, slot_base,
-                                           latent_, out, st_);
+                nemochonk::win_moe_combine(win_out_, d_win_tok_off_, d_win_w_, t_first, t_end - t_first, slot_base,
+                                           latent_, latent_out_, st_);
                 t_first = t_end;
             }
-        };
-        const double g0 = pmode ? nemo_now_ms() : 0.0;
-        if (total_gpu > 0) {
-            on_card(0, total_gpu, h_win_tok_off_, d_win_tok_off_, latent_out_,
-                    [&](int e) { return (const void*) L.slot[(size_t) e]; });
         } else {
             ck(cudaMemsetAsync(latent_out_, 0, (size_t) n * (size_t) latent_ * sizeof(float), cs(st_)),
                "latent out zero");
@@ -3355,37 +3303,6 @@ void Nemochonk::moe_ffn(const Block& B, int il, int n) {
             if (ps) nemo_profile_sync(cs(st_));
             nemo_prof_add(21, nemo_now_ms() - g0);
         }
-        // The sent experts, by one of the CPU's threads while the others calculate.  The last layer's are done: its
-        // work came before moe_ev_ in st_.
-        std::exception_ptr send_err;
-        const std::function<void()> send = [&] {
-            try {
-                ck(cudaSetDevice(device_), "win send device");
-                const cudaStream_t cst = cs(gqa_copy_st_);
-                for (size_t i = 0; i < win_sent_.size(); ++i) {
-                    const size_t e = (size_t) win_sent_[i], b = i % (size_t) kGqaBounceSlots;
-                    if (gqa_bounce_armed_[b]) ck(cudaEventSynchronize((cudaEvent_t) gqa_copy_ev_[b]), "win send buffer");
-                    gqa_bounce_armed_[b] = false;
-                    uint8_t* const from = (uint8_t*) gqa_copy_bounce_ + b * gqa_slot_stride_;
-                    std::memcpy(from, L.exp_gate + e * L.gu_stride, L.gu_bytes);
-                    std::memcpy(from + L.gu2(), L.exp_down + e * L.d_bytes, L.d_bytes);
-                    ck(cudaMemcpyAsync((uint8_t*) win_send_mem_ + i * gqa_slot_stride_, from, L.gu2() + L.d_bytes,
-                                       cudaMemcpyHostToDevice, cst),
-                       "win send");
-                    ck(cudaEventRecord((cudaEvent_t) gqa_copy_ev_[b], cst), "win send");
-                    gqa_bounce_armed_[b] = true;
-                    (void) cudaStreamQuery(cst);   // Windows holds queued work back until asked
-                }
-                ck(cudaEventRecord((cudaEvent_t) gqa_copy_done_ev_, cst), "win sent");
-                ck(cudaStreamWaitEvent(cs(st_), (cudaEvent_t) gqa_copy_done_ev_, 0), "win sent");
-                on_card(total_gpu, total_sent, h_sent_off, d_win_tok_off_ + kWinMaxRows + 1, win_send_out_,
-                        [&](int e) { return (const void*) sent_at(e); });
-                axpy(win_send_out_, 1.0f, latent_out_, n * latent_, true, st_);
-                (void) cudaStreamQuery(cs(st_));
-            } catch (...) {
-                send_err = std::current_exception();   // the CPU's threads must not see it
-            }
-        };
         const double c0 = pmode ? nemo_now_ms() : 0.0;
         const bool cpu_any = !prompt_ce_.empty();
         if (cpu_any) {
@@ -3393,10 +3310,8 @@ void Nemochonk::moe_ffn(const Block& B, int il, int n) {
             const size_t nl = (size_t) n * (size_t) latent_;
             strata::poly::cpu_experts(*workers_, prompt_ce_.data(), (int) prompt_ce_.size(), n, (int) L.gu_type,
                                       (int) L.u_type, (int) L.d_type, latent_, n_ff_expert_, h_prompt_in_, 16.0f,
-                                      false, h_prompt_out_, total_sent > 0 ? &send : nullptr, nullptr, nullptr, 0.f, 0.f,
-                                      true);
-            if (send_err) std::rethrow_exception(send_err);
-            if (total_gpu + total_sent > 0) {
+                                      false, h_prompt_out_, nullptr, nullptr, nullptr, 0.f, 0.f, true);
+            if (total_gpu > 0) {
                 ck(cudaMemcpyAsync(win_cpu_dev_, h_prompt_out_, nl * sizeof(float), cudaMemcpyHostToDevice, cs(st_)),
                    "win latent cpu");
                 axpy(win_cpu_dev_, 1.0f, latent_out_, (int) nl, true, st_);

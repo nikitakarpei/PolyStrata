@@ -37,7 +37,7 @@ void one(const MatsJob& j) {
                        else mmvq_kernel<T><<<grid, block>>>((const uint8_t*) j.w, rb, (const block_q8_1*) j.x, j.y, j.n_in, j.n_out, 1); break;
         ONE(12) ONE(16) ONE(17) ONE(18) ONE(21) ONE(22) ONE(23) ONE(29)
 #undef ONE
-        default: mats(&j, 1, 1, nullptr);
+        default: mats(&j, 1, 1, false, false, nullptr);
     }
 }
 }  // namespace
@@ -152,22 +152,25 @@ void run(const char* name, const std::vector<Case>& cs) {
         one(j), want.push_back(host(j.y, (size_t) j.n_out * j.count));
         mb += (double) j.n_out * (j.count > 4 ? j.count - 1 : j.count) * (j.type == 30 ? j.n_in * 2. : row_bytes(j.type) * (j.n_in / 256.)) / 1e6;
     }
-    std::printf("%-26s %5.1f MB, %4.1f us to read | one by one %5.1f", name, mb, mb / .912, timed([&] { for (auto& j : js) one(j); }));
-    for (int rows : {1, 2, 4, 8}) {
+    std::printf("%-18s %4.1f us to read | now %4.1f", name, mb / .912, timed([&] { for (auto& j : js) one(j); }));
+    const struct { int rows; bool staged, held; const char* name; } ways[] = {{1, false, false, "1"}, {2, true, false, "2s"}, {4, true, false, "4s"},
+        {2, false, true, "2h"}, {4, false, true, "4h"}, {8, false, true, "8h"}, {4, true, true, "4sh"}, {8, true, true, "8sh"}};
+    for (const auto& way : ways) {
         for (auto& j : js) cudaMemset(j.y, 0, (size_t) j.n_out * j.count * 4);
         for (size_t i = 0; i < js.size(); ++i)
             if (js[i].count > 4) {   // the expert that is not there keeps what was in its place
                 std::vector<float> keep(js[i].n_out, -7.f);
                 cudaMemcpy(js[i].y + 4 * js[i].y_stride, keep.data(), keep.size() * 4, cudaMemcpyHostToDevice);
             }
-        mats(js.data(), (int) js.size(), rows, nullptr);
+        const auto go = [&] { mats(js.data(), (int) js.size(), way.rows, way.staged, way.held, nullptr); };
+        go();
         size_t diff = 0, odd = 0;
         for (size_t i = 0; i < js.size(); ++i) {
             const auto got = host(js[i].y, want[i].size());
             for (size_t k = 0; k < got.size(); ++k) diff += std::memcmp(&got[k], &want[i][k], 4) != 0, odd += !std::isfinite(want[i][k]);
         }
         bad += diff || odd;
-        std::printf(" | r%d %5.1f%s", rows, timed([&] { mats(js.data(), (int) js.size(), rows, nullptr); }), diff || odd ? " FAIL" : "");
+        std::printf(" | %s %4.1f%s", way.name, timed(go), diff || odd ? " FAIL" : "");
     }
     std::printf("\n");
 }

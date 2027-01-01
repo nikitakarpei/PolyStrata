@@ -23,8 +23,8 @@ struct MatsJob {
 constexpr int kMatsJobs = 8;
 
 bool mats_type(int type);
-/// The jobs in one launch, `rows` (1, 2, 4 or 8) rows a warp; from two on the codebooks are read from shared memory.
-/// The bits of iq_mmvq() for the quantized types.
-void mats(const MatsJob* jobs, int n, int rows, void* stream);
+/// The jobs in one launch, `rows` (1, 2, 4 or 8) rows a warp.  staged: the codebooks are read from shared memory;
+/// held: a warp loads its column once for all its rows.  The bits of iq_mmvq() for the quantized types.
+void mats(const MatsJob* jobs, int n, int rows, bool staged, bool held, void* stream);
 
 }  // namespace strata::poly::nemochonk

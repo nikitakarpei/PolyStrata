@@ -14,6 +14,7 @@
 #include "nemochonk_mats.hpp"
 #include "nemochonk_mats_read.hpp"
 #include "nemochonk_ends.hpp"
+#include "nemochonk_experts_read.hpp"
 #include "nemochonk_gdp_read.hpp"
 #include "nemochonk_kernels.hpp"
 #include "qwen4_kernels.hpp"
@@ -168,8 +169,8 @@ const int mats_on = env::env_int_atoi_clamped("STRATA_NEMO_MATS", 0, 0, 3);
 // experts' up by lean().
 const int ends_on = env::env_int_atoi_clamped("STRATA_NEMO_ENDS", 0, 0, 7);
 // STRATA_NEMO_READ, for prompt calls: 1 a mixer's conv, recurrence and norm by gdp_read(), its input matrices by mats_read()
-// 2 in int8, 4 in 16 bits.  STRATA_NEMO_READ_SLICE: its tiles a slice, 0 its own choice.
-const int read_on = env::env_int_atoi_clamped("STRATA_NEMO_READ", 0, 0, 7);
+// 2 in int8, 4 in 16 bits; 8 the experts by experts_read().  STRATA_NEMO_READ_SLICE: its tiles a slice, 0 its own choice.
+const int read_on = env::env_int_atoi_clamped("STRATA_NEMO_READ", 0, 0, 15);
 const int read_slice = env::env_int_atoi_clamped("STRATA_NEMO_READ_SLICE", 0, 0, 64);
 // One decode row's matrices of one input in one launch: xq for the quantized ones, x for BF16.
 bool decode_mats(const DecodeMat* mats, int count, const float* x, const void* xq, void* stream) {
@@ -3703,16 +3704,24 @@ void Nemochonk::moe_ffn(const Block& B, int il, int n) {
             const int32_t* pos_idx = (const int32_t*) (ch + gqa_off_pos_idx_);
             const float* pos_w = (const float*) (ch + gqa_off_pos_w_);
             const void* wbase = (const void*) pc.base;
-            nemochonk::i8_quantize_q8(latent_in_, rtok, latent_, pc.rows, latent_, gqa_xq_in_, st_);
-            if (!kernels::gemm_iq_i8_grouped((int) L.gu_type, wbase, L.gu_stride, n_ff_expert_, latent_, gqa_xq_in_,
-                                             pc.rows, bounds, pc.mats, pc.max_rows, nullptr, gqa_hid_, n_ff_expert_,
-                                             st_, nullptr, at_up))
-                throw std::runtime_error("nemochonk: grouped prompt up failed");
-            nemochonk::sqrelu_i8_quantize_q8(gqa_hid_, pc.rows, n_ff_expert_, gqa_xq_hid_, 16.0f, st_);
-            if (!kernels::gemm_iq_i8_grouped((int) L.d_type, wbase, L.d_bytes, latent_, n_ff_expert_, gqa_xq_hid_,
-                                             pc.rows, bounds, pc.mats, pc.max_rows, nullptr, gqa_delta_, latent_, st_,
-                                             nullptr, at_down))
-                throw std::runtime_error("nemochonk: grouped prompt down failed");
+            const nemochonk::ReadExperts of{(int) L.gu_type, (int) L.d_type, wbase, at_up, at_down, bounds, rtok, pc.rows, pc.mats};
+            const auto* lie = (const int64_t*) (gqa_desc_h_ + (size_t) ci * gqa_desc_chunk_bytes_ + gqa_off_at_up_);
+            const auto* lie_down = (const int64_t*) (gqa_desc_h_ + (size_t) ci * gqa_desc_chunk_bytes_ + gqa_off_at_down_);
+            bool whole = true;   // at multiples of 16
+            for (int k = 0; k < pc.mats; ++k) whole &= ((lie[k] | lie_down[k]) & 15) == 0;
+            if (!((read_on & 8) && whole && latent_ == 768 && n_ff_expert_ == 4096 &&
+                  nemochonk::experts_read(of, latent_in_, gqa_delta_, 16.0f, gqa_hid_, (size_t) gqa_route_chunk_ * (size_t) n_ff_expert_ * sizeof(float), st_))) {
+                nemochonk::i8_quantize_q8(latent_in_, rtok, latent_, pc.rows, latent_, gqa_xq_in_, st_);
+                if (!kernels::gemm_iq_i8_grouped((int) L.gu_type, wbase, L.gu_stride, n_ff_expert_, latent_, gqa_xq_in_,
+                                                 pc.rows, bounds, pc.mats, pc.max_rows, nullptr, gqa_hid_, n_ff_expert_,
+                                                 st_, nullptr, at_up))
+                    throw std::runtime_error("nemochonk: grouped prompt up failed");
+                nemochonk::sqrelu_i8_quantize_q8(gqa_hid_, pc.rows, n_ff_expert_, gqa_xq_hid_, 16.0f, st_);
+                if (!kernels::gemm_iq_i8_grouped((int) L.d_type, wbase, L.d_bytes, latent_, n_ff_expert_, gqa_xq_hid_,
+                                                 pc.rows, bounds, pc.mats, pc.max_rows, nullptr, gqa_delta_, latent_, st_,
+                                                 nullptr, at_down))
+                    throw std::runtime_error("nemochonk: grouped prompt down failed");
+            }
             nemochonk::gqa_reduce(gqa_delta_, tok_off, pos_idx, pos_w, n, latent_, latent_out_, st_);
         };
         if (n_total_chunks > 0) {

@@ -1189,6 +1189,15 @@ Nemochonk::~Nemochonk() {
     if (h_prompt_in_ev_) cudaEventDestroy((cudaEvent_t) h_prompt_in_ev_);
     if (h_dec_log_) hfree(h_dec_log_);
     if (h_dec_cpu_) hfree(h_dec_cpu_);
+    if (bell_th_.joinable()) {
+        {
+            std::lock_guard<std::mutex> lk(bell_m_);
+            bell_quit_.store(true);
+            bell_stop_.store(true);
+        }
+        bell_cv_.notify_one();
+        bell_th_.join();
+    }
     for (void* p : {h_bell_, (void*) h_bell_ids_, (void*) h_bell_w_, (void*) h_bell_slots_, (void*) h_bell_t_})
         if (p) hfree(p);
     if (h_prompt_in_) hfree(h_prompt_in_);
@@ -1834,6 +1843,7 @@ void Nemochonk::bell_init() {
         bell_engine_marks[0] = bell_engine_marks[1] = 0;
         std::memset(h_bell_t_, 0, layers_.size() * kBellMarks * sizeof(*h_bell_t_));
     }
+    bell_th_ = std::thread([this] { bell_loop(); });
     std::fprintf(stderr, "strata-poly: nemochonk: STRATA_NEMO_BELL=%d: written tokens are queued ahead of the CPU\n",
                  bell_mode_);
 #endif
@@ -1982,41 +1992,65 @@ void Nemochonk::bell_answer(int il) {
                                   nullptr, nullptr, 0.f, 0.f, true);
 }
 
-void Nemochonk::bell_serve_ready() {
+void Nemochonk::bell_loop() {
     auto* const bell = (nemochonk::DecodeBell*) h_bell_;
-    while ((int32_t) (bell->passed - bell_seen_) > 0) {
-        std::atomic_thread_fence(std::memory_order_acquire);
-        if (bell_done_ >= bell_layers_.size()) throw std::runtime_error("nemochonk bell: a ring too many");
-        const double a0 = h_bell_t_ ? nemo_now_ms() : 0.0;
-        bell_answer(bell_layers_[bell_done_++]);
-        if (h_bell_t_) bell_ms_[9] += nemo_now_ms() - a0;
-        std::atomic_thread_fence(std::memory_order_release);
-        bell->ack = ++bell_seen_;
+    uint32_t token = 0;
+    for (;;) {
+        const auto idle = std::chrono::steady_clock::now();
+        const auto called = [&] { return bell_quit_.load() || bell_asked_.load() != token; };
+        for (unsigned spins = 1; !called(); ++spins) {
+            strata_cpu_pause();
+            if ((spins & 1023u) || std::chrono::steady_clock::now() - idle < std::chrono::milliseconds(3)) continue;
+            std::unique_lock<std::mutex> lk(bell_m_);
+            bell_cv_.wait(lk, called);
+        }
+        if (bell_quit_.load()) return;
+        token = bell_asked_.load();
+        try {
+            for (size_t done = 0; done < bell_layers_.size() && !bell_stop_.load(std::memory_order_acquire);) {
+                if ((int32_t) (bell->passed - bell_seen_) <= 0) {
+                    strata_cpu_pause();
+                    continue;
+                }
+                std::atomic_thread_fence(std::memory_order_acquire);
+                const double a0 = h_bell_t_ ? nemo_now_ms() : 0.0;
+                bell_answer(bell_layers_[done]);
+                if (h_bell_t_) bell_ms_[9] += nemo_now_ms() - a0;
+                std::atomic_thread_fence(std::memory_order_release);
+                bell->ack = ++bell_seen_;
+                bell_done_.store(++done, std::memory_order_release);
+            }
+        } catch (...) {
+            bell_error_ = std::current_exception();
+            bell->abort = 1;   // the card's waits end, and so do the calls that wait for it
+            bell_failed_.store(true, std::memory_order_release);
+        }
+        bell_ended_.store(token, std::memory_order_release);
     }
 }
 
-// Answers the card until it has passed `layers` of this token's layers with experts.
+void Nemochonk::bell_rest() {
+    while (bell_ended_.load(std::memory_order_acquire) != bell_asked_.load()) strata_cpu_pause();
+}
+
+// Waits until this token's first `layers` layers with experts have their answers.
 void Nemochonk::bell_wait_for(size_t layers) {
     auto moved = std::chrono::steady_clock::now();
-    size_t done = bell_done_;
-    for (unsigned spins = 0; bell_done_ < layers; ++spins) {
-        bell_serve_ready();
-        if (bell_done_ != done) {
-            done = bell_done_;
+    size_t done = bell_done_.load(std::memory_order_acquire);
+    for (unsigned spins = 0; done < layers; ++spins) {
+        if (bell_failed_.load(std::memory_order_acquire)) std::rethrow_exception(bell_error_);
+        const size_t now = bell_done_.load(std::memory_order_acquire);
+        if (now != done) {
+            done = now;
             moved = std::chrono::steady_clock::now();
             spins = 0;
             continue;
         }
         if ((spins & 4095u) == 0) {   // the query also hands over what the driver still holds back
             const cudaError_t q = cudaStreamQuery(cs(st_));
-            if (q == cudaSuccess) {
-                bell_serve_ready();
-                if (bell_done_ < layers) throw std::runtime_error("nemochonk bell: the card is done but rang too few times");
-                return;
-            }
-            if (q != cudaErrorNotReady) ck(q, "nemochonk bell");
+            if (q != cudaSuccess && q != cudaErrorNotReady) ck(q, "nemochonk bell");
             if (std::chrono::steady_clock::now() - moved > std::chrono::seconds(20))
-                throw std::runtime_error("nemochonk bell: no ring in 20 s");
+                throw std::runtime_error("nemochonk bell: no answer in 20 s");
         }
         strata_cpu_pause();
     }
@@ -2186,7 +2220,13 @@ void Nemochonk::bell_token() {
         if (moved)
             ck(cudaMemcpyAsync(d_bell_slots_, h_bell_slots_, layers_.size() * (size_t) n_expert_ * sizeof(void*),
                                cudaMemcpyHostToDevice, cs(st_)), "nemochonk bell places");
-        bell_done_ = 0;
+        bell_done_.store(0);
+        bell_stop_.store(false);
+        {
+            std::lock_guard<std::mutex> lk(bell_m_);
+            bell_asked_.fetch_add(1);
+        }
+        bell_cv_.notify_one();
         size_t queued = 0, part = 0, rings = 0;
         std::vector<std::function<void()>> work;
         const auto flush = [&] {
@@ -2203,7 +2243,6 @@ void Nemochonk::bell_token() {
             rings = 0;
             if (part == 1) (void) cudaStreamQuery(cs(st_));
             if (part == 1 && h_bell_t_) bell_gap_[3] = nemo_now_ms() - bell_cpu_start_;
-            bell_serve_ready();
         };
         const int end = std::min(hi_, n_layer_);
         for (int il = lo_; il < end; ++il) {
@@ -2215,7 +2254,6 @@ void Nemochonk::bell_token() {
             } else {
                 flush();
                 attn_layer(B, il, 1, pos_);
-                bell_serve_ready();
             }
             work.push_back([this, il] { bell_tail(il); });
             if (bell_mode_ == 1) flush();
@@ -2223,14 +2261,18 @@ void Nemochonk::bell_token() {
         flush();
         if (h_bell_t_) bell_fine_[18] += nemo_now_ms() - bell_cpu_start_;
         bell_wait_for(bell_layers_.size());
+        bell_rest();
     } catch (...) {
         auto* const bell = (nemochonk::DecodeBell*) h_bell_;
         bell->abort = 1;
         std::atomic_thread_fence(std::memory_order_seq_cst);
+        bell_stop_.store(true);
+        bell_rest();
         (void) cudaStreamSynchronize(cs(st_));
         bell_seen_ = bell->passed;
         bell->ack = bell_seen_;
         bell->abort = 0;
+        bell_failed_.store(false);
         bell_open_ = false;
         throw;
     }

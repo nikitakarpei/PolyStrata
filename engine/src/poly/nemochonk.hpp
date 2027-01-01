@@ -11,6 +11,11 @@
 #include "cpu_experts.hpp"
 #include "engine.hpp"
 
+#include <atomic>
+#include <condition_variable>
+#include <exception>
+#include <mutex>
+#include <thread>
 #include <cstdint>
 #include <memory>
 #include <chrono>
@@ -189,7 +194,8 @@ private:
     void bell_init();
     bool bell_usable() const;
     void bell_token();
-    void bell_serve_ready();
+    void bell_loop();                   ///< bell_th_: answers the card
+    void bell_rest();                   ///< waits until bell_th_ is out of this token
     void bell_wait_for(size_t layers);
     void bell_answer(int il);
     void bell_head(int il);
@@ -202,7 +208,15 @@ private:
     void **h_bell_slots_ = nullptr, **d_bell_slots_ = nullptr;   ///< layers * experts: where each is in VRAM
     uint32_t* d_bell_seq_ = nullptr;
     uint32_t bell_seen_ = 0;            ///< the card's layers answered so far, over all tokens
-    size_t bell_done_ = 0;              ///< and in this token
+    // The card waits for its answers, and a call into the driver may wait for the card: another thread's upload holds
+    // the driver's lock until the card moves.  So the answers come from a thread that never calls the driver.
+    std::thread bell_th_;
+    std::mutex bell_m_;
+    std::condition_variable bell_cv_;
+    std::atomic<uint32_t> bell_asked_{0}, bell_ended_{0};   ///< tokens given to bell_th_, and those it is through with
+    std::atomic<size_t> bell_done_{0};                      ///< layers answered in this token
+    std::atomic<bool> bell_stop_{false}, bell_failed_{false}, bell_quit_{false};
+    std::exception_ptr bell_error_;                         ///< what bell_failed_ is about
     std::vector<int> bell_layers_;      ///< the layers with experts, in order
     std::vector<void*> bell_g_;
     int bell_route_ = 0;                       ///< STRATA_NEMO_ROUTE1: 1 the picks and the ring in one launch, 2 BF16 routers

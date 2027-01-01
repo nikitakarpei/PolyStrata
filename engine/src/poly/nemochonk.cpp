@@ -171,8 +171,8 @@ const int mats_on = env::env_int_atoi_clamped("STRATA_NEMO_MATS", 0, 0, 3);
 const int ends_on = env::env_int_atoi_clamped("STRATA_NEMO_ENDS", 0, 0, 7);
 // STRATA_NEMO_READ, for prompt calls: 1 a mixer's conv, recurrence and norm by gdp_read(), 2 its input matrices by
 // mats_read(); 8 the experts by experts_read(); 16 the router, as BF16, and the latents by mats_read(); 32 all other
-// matrices, by read_lin().  STRATA_NEMO_READ_SLICE: its tiles a slice, 0 its own choice.
-const int read_on = env::env_int_atoi_clamped("STRATA_NEMO_READ", 0, 0, 63);
+// matrices, by read_lin(); 64 experts that wait in the stage start before the CPU's share.  STRATA_NEMO_READ_SLICE: its tiles a slice, 0 its own choice.
+const int read_on = env::env_int_atoi_clamped("STRATA_NEMO_READ", 0, 0, 127);
 const int read_slice = env::env_int_atoi_clamped("STRATA_NEMO_READ_SLICE", 0, 0, 64);
 // STRATA_NEMO_ROUTER_BF16: the routers are loaded as BF16 where that loses nothing, half the bytes.
 const bool router_half = env::env_flag_default("STRATA_NEMO_ROUTER_BF16", false);
@@ -3726,14 +3726,29 @@ void Nemochonk::moe_ffn(const Block& B, int il, int n) {
             g_groups_.clear();
         }
         const int n_res_chunks = (int) g_chunks_.size();
+        int n_ready_chunks = n_res_chunks;   // those whose experts are all on the card by now
         if (total_stream > 0) {
             group_routes(s_counts_, s_all_exp_, s_all_tok_, s_all_wf_, s_grouped_tok_, s_grouped_w_, s_off_,
                          s_cursor_, s_groups_);
-            build_chunks(s_groups_, s_grouped_tok_, s_grouped_w_, (uintptr_t) gqa_stage_,
-                         [&](int e) {
-                             return (int64_t) s_slot_[(size_t) e] * (int64_t) gqa_slot_stride_;
-                         },
-                         true);
+            const auto build = [&] {
+                build_chunks(s_groups_, s_grouped_tok_, s_grouped_w_, (uintptr_t) gqa_stage_,
+                             [&](int e) {
+                                 return (int64_t) s_slot_[(size_t) e] * (int64_t) gqa_slot_stride_;
+                             },
+                             true);
+            };
+            if (read_on & 64) {   // the experts an earlier call brought need not wait for the CPU and this call's copies
+                std::vector<uint8_t> late((size_t) n_expert_, 0);
+                for (const auto& cp : copy_list) late[(size_t) cp.second] = 1;
+                const auto cut = std::stable_partition(s_groups_.begin(), s_groups_.end(),
+                                                       [&](const PromptGroup& g) { return !late[(size_t) g.e]; });
+                const std::vector<PromptGroup> rest(cut, s_groups_.end());
+                s_groups_.erase(cut, s_groups_.end());
+                build();
+                n_ready_chunks = (int) g_chunks_.size();
+                s_groups_ = rest;
+            }
+            build();
         } else {
             s_groups_.clear();
         }
@@ -3776,7 +3791,7 @@ void Nemochonk::moe_ffn(const Block& B, int il, int n) {
                "prompt gpu descriptors");
             ck(cudaMemsetAsync(latent_out_, 0, nl * sizeof(float), cs(st_)), "latent out zero");
             part(32, false);
-            for (int ci = 0; ci < n_res_chunks; ++ci) launch_chunk(ci);
+            for (int ci = 0; ci < n_ready_chunks; ++ci) launch_chunk(ci);
             flush_gpu_queue(st_);
         }
         part(33, true);
@@ -3866,7 +3881,7 @@ void Nemochonk::moe_ffn(const Block& B, int il, int n) {
             ck(cudaStreamWaitEvent(cs(st_), (cudaEvent_t) gqa_copy_done_ev_, 0), "streamed expert wait");
         part(35, true);
         copy_unwind_guard.committed = true;
-        for (int ci = n_res_chunks; ci < n_total_chunks; ++ci) launch_chunk(ci);
+        for (int ci = n_ready_chunks; ci < n_total_chunks; ++ci) launch_chunk(ci);
         part(36, true);
         if (n_stream_chunks > 0 && gqa_stage_use_ev_) {
             ck(cudaEventRecord((cudaEvent_t) gqa_stage_use_ev_, cs(st_)), "stage use ev");

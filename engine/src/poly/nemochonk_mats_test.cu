@@ -258,9 +258,9 @@ void reads(const char* name, int n_in, const std::vector<int>& types, const std:
     for (int i = 0; i < n; ++i) m.push_back({types[i], weights(types[i], n_in, outs[i]), outs[i], dev(std::vector<float>((size_t) rows * outs[i]))});
     std::vector<uint8_t> room((size_t) rows * 16896 * 4);
     void* work = dev(room);
-    for (const bool fp16 : {false, true}) {
-        std::printf("reads %-9s %4d in %4d rows %s:", name, n_in, rows, fp16 ? "fp16" : "int8");
-        if (!mats_read(m.data(), n, n_in, dx, rows, fp16, work, room.size(), 0, nullptr)) { std::puts(" did nothing FAIL"), ++bad; continue; }
+    {
+        std::printf("reads %-9s %4d in %4d rows:", name, n_in, rows);
+        if (!mats_read(m.data(), n, n_in, dx, rows, work, room.size(), 0, nullptr)) { std::puts(" did nothing FAIL"), ++bad; return; }
         double most = 0;
         for (const int r : {0, 777 % rows, rows - 1}) {
             std::vector<block_q8_1> xq(n_in / 32);
@@ -291,7 +291,7 @@ void reads(const char* name, int n_in, const std::vector<int>& types, const std:
         bad += fail;
         std::printf(" apart %.4f%s | ms by slice", most, fail ? " FAIL" : "");
         for (const int s : {0, 32, 24, 16, 12, 8, 4})
-            std::printf(" %d: %.2f", s, timed_few([&] { mats_read(m.data(), n, n_in, dx, rows, fp16, work, room.size(), s, nullptr); }) / 1e3);
+            std::printf(" %d: %.2f", s, timed_few([&] { mats_read(m.data(), n, n_in, dx, rows, work, room.size(), s, nullptr); }) / 1e3);
         std::printf("\n"), std::fflush(stdout);
     }
     for (auto& a : m) cudaFree((void*) a.w), cudaFree(a.y);
@@ -314,10 +314,10 @@ void reads8(int n_in, int n_out, int rows) {
     }
     const float* dx = dev(x);
     const uint8_t* dw = dev(w);
-    std::vector<uint8_t> room((size_t) rows * 16896 * 4);
+    std::vector<uint8_t> room((size_t) 2048 * 16896 * 4);   // the engine's, whatever the rows
     void* work = dev(room);
     const ReadMat m{8, dw, n_out, dev(std::vector<float>((size_t) rows * n_out))};
-    const bool took = mats_read(&m, 1, n_in, dx, rows, false, work, room.size(), 0, nullptr);
+    const bool took = mats_read(&m, 1, n_in, dx, rows, work, room.size(), 0, nullptr);
     const auto got = host(m.y, (size_t) rows * n_out);
     double most = 0;
     for (const int r : {0, 777 % rows, rows - 1}) {
@@ -340,7 +340,7 @@ void reads8(int n_in, int n_out, int rows) {
     const bool fine = took && most < 0.01;
     bad += !fine;
     std::printf("reads Q8_0 %5d to %5d, %4d rows: apart %.5f | %.2f ms%s\n", n_in, n_out, rows, most,
-                timed_few([&] { mats_read(&m, 1, n_in, dx, rows, false, work, room.size(), 0, nullptr); }) / 1e3, fine ? "" : " FAIL");
+                timed_few([&] { mats_read(&m, 1, n_in, dx, rows, work, room.size(), 0, nullptr); }) / 1e3, fine ? "" : " FAIL");
     cudaFree((void*) dx), cudaFree((void*) dw), cudaFree(work), cudaFree(m.y);
 }
 // The router and the latents of a layer with experts, against sums in double: how far apart, and the picks that change.
@@ -365,7 +365,7 @@ void router() {
     const ReadMat m[2] = {{30, dev(gate), 512, dev(std::vector<float>((size_t) rows * 512))}, {8, dev(down), 768, dev(std::vector<float>((size_t) rows * 768))}};
     std::vector<uint8_t> room((size_t) rows * 16896 * 4);
     void* work = dev(room);
-    bool took = mats_read(m, 2, n_in, dx, rows, false, work, room.size(), 0, nullptr);
+    bool took = mats_read(m, 2, n_in, dx, rows, work, room.size(), 0, nullptr);
     const auto a = host(m[0].y, (size_t) rows * 512), b = host(m[1].y, (size_t) rows * 768);
     double e[2] = {}, t[2] = {};
     int moved = 0;
@@ -393,7 +393,7 @@ void router() {
     const bool fine = took && far < 0.01 && lat < 0.01;
     bad += !fine;
     std::printf("reads router: apart %.5f, latents %.5f, %d of %d picks not the same | %.2f ms%s\n", far, lat, moved, some * 10,
-                timed_few([&] { mats_read(m, 2, n_in, dx, rows, false, work, room.size(), 0, nullptr); }) / 1e3, fine ? "" : " FAIL");
+                timed_few([&] { mats_read(m, 2, n_in, dx, rows, work, room.size(), 0, nullptr); }) / 1e3, fine ? "" : " FAIL");
 }
 }  // namespace
 

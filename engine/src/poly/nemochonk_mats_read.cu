@@ -913,7 +913,7 @@ int layout_of(int type) {
 
 namespace strata::poly::nemochonk {
 
-bool mats_read(const ReadMat* mats, int n, int n_in, const float* x, int rows, bool fp16, void* work, size_t bytes, int slice, void* stream) {
+bool mats_read(const ReadMat* mats, int n, int n_in, const float* x, int rows, void* work, size_t bytes, int slice, void* stream) {
     using namespace ncx::c2;
     if (n < 1 || n > DEST_MAX || rows < 9 || n_in < 256 || n_in > 12288 || n_in % 256 || ((uintptr_t)x & 15)) return false;
     Mat m[2][DEST_MAX];
@@ -922,7 +922,7 @@ bool mats_read(const ReadMat* mats, int n, int n_in, const float* x, int rows, b
     for (int i = 0; i < n; ++i) {
         const int layout = layout_of(mats[i].type);
         if (!layout || mats[i].n_out < 1 || ((uintptr_t)mats[i].w & 15)) return false;
-        const int half = fp16 || only_half(layout);
+        const int half = only_half(layout);
         m[half][k[half]] = Mat{layout, (const uint8_t*)mats[i].w, mats[i].n_out, n_in};
         y[half][k[half]++] = mats[i].y;
     }
@@ -945,6 +945,6 @@ bool mats_read(const ReadMat* mats, int n, int n_in, const float* x, int rows, b
 #else
 #include "nemochonk_mats_read.hpp"
 namespace strata::poly::nemochonk {
-bool mats_read(const ReadMat*, int, int, const float*, int, bool, void*, size_t, int, void*) { return false; }
+bool mats_read(const ReadMat*, int, int, const float*, int, void*, size_t, int, void*) { return false; }
 }  // namespace strata::poly::nemochonk
 #endif

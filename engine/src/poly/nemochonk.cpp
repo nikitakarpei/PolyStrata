@@ -168,10 +168,9 @@ const int mats_on = env::env_int_atoi_clamped("STRATA_NEMO_MATS", 0, 0, 3);
 // STRATA_NEMO_ENDS: 1 the norms in one pass, 2 the experts' sum normed once and their way up a warp a row, 4 the
 // experts' up by lean().
 const int ends_on = env::env_int_atoi_clamped("STRATA_NEMO_ENDS", 0, 0, 7);
-// STRATA_NEMO_READ, for prompt calls: 1 a mixer's conv, recurrence and norm by gdp_read(), its input matrices by mats_read()
-// 2 in int8, 4 in 16 bits; 8 the experts by experts_read(); 16 the router, as BF16
-// (STRATA_NEMO_ROUTE1 2), and the latents by mats_read(); 32 all other
-// matrices of a prompt, by read_lin().  STRATA_NEMO_READ_SLICE: its tiles a slice, 0 its own choice.
+// STRATA_NEMO_READ, for prompt calls: 1 a mixer's conv, recurrence and norm by gdp_read(), 2 its input matrices by
+// mats_read(); 8 the experts by experts_read(); 16 the router, as BF16, and the latents by mats_read(); 32 all other
+// matrices, by read_lin().  STRATA_NEMO_READ_SLICE: its tiles a slice, 0 its own choice.
 const int read_on = env::env_int_atoi_clamped("STRATA_NEMO_READ", 0, 0, 63);
 const int read_slice = env::env_int_atoi_clamped("STRATA_NEMO_READ_SLICE", 0, 0, 64);
 // STRATA_NEMO_ROUTER_BF16: the routers are loaded as BF16 where that loses nothing, half the bytes.
@@ -2285,7 +2284,7 @@ void Nemochonk::read_lin(const Dev& w, const float* x, float* y, int n, const vo
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
     const nemochonk::ReadMat m{(int) w.type, w.p, w.n_out, y};
     if ((read_on & 32) && n >= 64 && w.scale == 1.0f &&   // the place of a mixer's conv is free but while one runs
-        nemochonk::mats_read(&m, 1, w.n_in, x, n, false, gdp_conv_, (size_t) n * (size_t) gdp_channels_ * sizeof(float), read_slice, st_))
+        nemochonk::mats_read(&m, 1, w.n_in, x, n, gdp_conv_, (size_t) buf_rows_ * (size_t) gdp_channels_ * sizeof(float), read_slice, st_))
         return;
 #endif
     lin(w, x, y, n, xq);
@@ -2441,8 +2440,8 @@ void Nemochonk::layer_head(Layer& L, int il, int n) {
             const nemochonk::ReadMat both[2] = {{(int) kTypeBF16, gate, n_expert_, rl_},
                                                 {(int) B.latent_down.type, B.latent_down.p, latent_, latent_in_}};
             if (!gate || B.latent_down.scale != 1.0f ||   // no mixer has run yet: the place of the conv's output is free
-                !nemochonk::mats_read(both, 2, n_embd_, shortcut_, n, false, gdp_conv_,
-                                      (size_t) n * (size_t) gdp_channels_ * sizeof(float), read_slice, st_)) {
+                !nemochonk::mats_read(both, 2, n_embd_, shortcut_, n, gdp_conv_,
+                                      (size_t) buf_rows_ * (size_t) gdp_channels_ * sizeof(float), read_slice, st_)) {
                 lin(Lm.gate_inp, shortcut_, rl_, n);
                 lin(B.latent_down, shortcut_, latent_in_, n);
             }
@@ -2593,10 +2592,10 @@ void Nemochonk::gdp_layer(Block& B, int il, int n) {
             if (proj[i].w->scale != 1.0f) return false;
             m[i] = {(int) proj[i].w->type, proj[i].w->p, (int) proj[i].w->n_out, proj[i].y};
         }
-        return nemochonk::mats_read(m, 6, n_embd_, xn_, n, (read_on & 4) != 0, gdp_conv_, (size_t) n * (size_t) gdp_channels_ * sizeof(float),
+        return nemochonk::mats_read(m, 6, n_embd_, xn_, n, gdp_conv_, (size_t) buf_rows_ * (size_t) gdp_channels_ * sizeof(float),
                                     read_slice, st_);
     };
-    if (!((read_on & 6) && n > 8 && !snap_bits_ && read_inputs()) &&
+    if (!((read_on & 2) && n > 8 && !snap_bits_ && read_inputs()) &&
         !(n == 1 && !snap_bits_ && (mats_on & 1) && decode_mats(one, 6, xn_, xq_, st_)) &&
         !decode_q8_many(n_embd_, n, proj, 6, xq_, st_)) {
         lin(B.wq, xn_, gdp_q_, n, xq_);

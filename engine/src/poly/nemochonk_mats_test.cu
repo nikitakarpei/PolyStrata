@@ -3,6 +3,7 @@
 #include "../kernels/cuda/iq_kernels.cu"
 
 #include "nemochonk_mats.hpp"
+#include "nemochonk_mats_read.hpp"
 
 #include <array>
 #include <chrono>
@@ -25,6 +26,30 @@ __global__ void __launch_bounds__(128) picks_kernel(const void* const* table, co
     if (!w) return;
     const float s = row_dot<TY>(w + off + (size_t) row * rb, (const block_q8_1*) (x + j / every * xs), n_in / Fmt<TY>::qk, threadIdx.x);
     if (threadIdx.x == 0) y[j * ys + row] = s;
+}
+// Only the reads of IQ3_S [rows][3072]: as the kernels for one token have them, or 16 bytes a lane from end to end.
+template <bool STRAIGHT>
+__global__ void __launch_bounds__(128) bytes_kernel(const uint8_t* w, int rows, uint32_t* out) {
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, row = blockIdx.x * 16 + warp * 4;
+    constexpr int rb = 12 * 110;
+    uint32_t a = 0;
+    if constexpr (STRAIGHT) {
+        for (int i = lane; i < 4 * rb / 16; i += 32)
+            if (row < rows) {
+                const uint4 v = *(const uint4*) (w + (size_t) row * rb + 16 * i);
+                a ^= v.x ^ v.y ^ v.z ^ v.w;
+            }
+    } else {
+        for (int r = row; r < row + 4 && r < rows; ++r)
+            for (int k = lane; k < 96; k += 32) {
+                const uint8_t* b = w + (size_t) r * rb + (k >> 3) * 110;
+                const int ib = k & 7;
+                const auto* q = (const uint16_t*) (b + 2 + 8 * ib);
+                const auto* s = (const uint16_t*) (b + 74 + 4 * ib);
+                a ^= q[0] ^ q[1] ^ q[2] ^ q[3] ^ s[0] ^ s[1] ^ b[66 + ib] ^ b[106 + (ib >> 1)] ^ *(const uint16_t*) b;
+            }
+    }
+    if (a == 0x12345678u) *out = a;
 }
 size_t row_bytes(int t) {
     return t == 12 ? sizeof(block_q4_K) : t == 16 ? sizeof(block_iq2_xxs) : t == 17 ? sizeof(block_iq2_xs) : t == 18 ? sizeof(block_iq3_xxs)
@@ -275,11 +300,86 @@ void tab() {
     for (const int t : {21, 23, 18, 22}) run_tab(("mixer out " + std::to_string(t)).c_str(), {{t, 1536, 3072, 1}});
     run_tab("odd rows", {{21, 3072, 13, 1}, {18, 768, 7, 10}, {22, 1536, 5, 1}, {30, 3072, 5, 1}, {16, 4096, 3, 1}});
 }
+float timed_few(const std::function<void()>& f) {   // us, the best of five
+    float best = 1e9f;
+    for (int r = 0; r < 6; ++r) {
+        cudaDeviceSynchronize();
+        const auto t = std::chrono::steady_clock::now();
+        f(), cudaDeviceSynchronize();
+        if (r) best = std::min(best, std::chrono::duration<float, std::micro>(std::chrono::steady_clock::now() - t).count());
+    }
+    return best;
+}
+void order() {
+    const int rows = 18432;
+    const uint8_t* w = weights(21, 3072, rows);
+    uint32_t* out = dev(std::vector<uint32_t>(1));
+    const double mb = rows * 1320. / 1e6;
+    const float a = timed([&] { bytes_kernel<false><<<rows / 16, 128>>>(w, rows, out); }), b = timed([&] { bytes_kernel<true><<<rows / 16, 128>>>(w, rows, out); });
+    std::printf("order: %.1f MB of IQ3_S, reads alone: in today's order %.1f us, end to end %.1f us, at 912 GB/s %.1f us\n", mb, a, b, mb / .912);
+}
+// mats_read() for a mixer's input matrices: some rows against mats(), and the time by tiles a slice.
+void reads(const char* name, int k, int v, int q, int g, int rows) {
+    rng.seed(11);
+    const int n_in = 3072, types[6] = {30, 30, k, v, q, g}, outs[6] = {24, 72, 9216, 4608, 3072, 1536};
+    std::normal_distribution<float> d(0.f, 1.f);
+    std::vector<float> x((size_t) rows * n_in);
+    for (auto& f : x) f = d(rng);
+    const float* dx = dev(x);
+    std::vector<ReadMat> m;
+    for (int i = 0; i < 6; ++i) m.push_back({types[i], weights(types[i], n_in, outs[i]), outs[i], dev(std::vector<float>((size_t) rows * outs[i]))});
+    std::vector<uint8_t> room((size_t) rows * 16896 * 4);
+    void* work = dev(room);
+    for (const bool fp16 : {false, true}) {
+        std::printf("reads %-9s %4d rows %s:", name, rows, fp16 ? "fp16" : "int8");
+        if (!mats_read(m.data(), 6, n_in, dx, rows, fp16, work, room.size(), 0, nullptr)) { std::puts(" did nothing FAIL"), ++bad; continue; }
+        double most = 0;
+        for (const int r : {0, 777 % rows, rows - 1}) {
+            std::vector<block_q8_1> xq(n_in / 32);
+            for (int b = 0; b < n_in / 32; ++b) {
+                const float* f = &x[(size_t) r * n_in + b * 32];
+                float top = 0;
+                for (int i = 0; i < 32; ++i) top = std::max(top, std::fabs(f[i]));
+                const float s = top > 0 ? top / 127 : 1.f;
+                int sum = 0;
+                for (int i = 0; i < 32; ++i) sum += xq[b].qs[i] = (int8_t) std::lround(f[i] / s);
+                xq[b].ds.x = __float2half(s), xq[b].ds.y = __float2half(s * sum);
+            }
+            const block_q8_1* dq = dev(xq);
+            for (int i = 0; i < 6; ++i) {
+                float* y = dev(std::vector<float>(outs[i]));
+                MatsJob j{types[i], n_in, outs[i], 1};
+                j.w = m[i].w, j.x = types[i] == 30 ? (const void*) (dx + (size_t) r * n_in) : (const void*) dq, j.x_every = 1, j.y = y, j.y_stride = outs[i];
+                mats(&j, 1, 1, false, nullptr);
+                const auto want = host(y, outs[i]), got = host(m[i].y + (size_t) r * outs[i], outs[i]);
+                double e = 0, t = 0;
+                for (int c = 0; c < outs[i]; ++c) e += std::pow((double) got[c] - want[c], 2), t += std::pow((double) want[c], 2);
+                most = std::max(most, std::sqrt(e / t));
+                cudaFree(y);
+            }
+            cudaFree((void*) dq);
+        }
+        const bool fail = !(most < 0.03);
+        bad += fail;
+        std::printf(" apart %.4f%s | ms by slice", most, fail ? " FAIL" : "");
+        for (const int s : {0, 32, 24, 16, 12, 8, 4})
+            std::printf(" %d: %.2f", s, timed_few([&] { mats_read(m.data(), 6, n_in, dx, rows, fp16, work, room.size(), s, nullptr); }) / 1e3);
+        std::printf("\n"), std::fflush(stdout);
+    }
+    for (auto& a : m) cudaFree((void*) a.w), cudaFree(a.y);
+    cudaFree((void*) dx), cudaFree(work);
+}
 }  // namespace
 
 int main(int argc, char** argv) {
     int n = 0;
     if (cudaGetDeviceCount(&n) != cudaSuccess || n < 1) return std::puts("SKIP (no GPU)"), 77;
+    if (argc > 1 && std::string(argv[1]) == "read") {
+        order();
+        for (const int rows : {2048, 1024, 300}) reads("mixer 37", 21, 21, 21, 21, rows);
+        reads("mixer 4", 22, 18, 18, 16, 2048), reads("mixer 18", 21, 21, 23, 21, 2048);
+        return std::puts(bad ? "FAILED" : "PASSED"), bad != 0;
+    }
     std::puts("tab: us, best of mats() and tabled()"), tab();
     if (argc > 1 && std::string(argv[1]) == "tab") return std::puts(bad ? "FAILED" : "PASSED"), bad != 0;
     std::puts("lean: us by rows a warp: first matrix/others/BF16");

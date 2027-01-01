@@ -171,9 +171,8 @@ const int mats_on = env::env_int_atoi_clamped("STRATA_NEMO_MATS", 0, 0, 3);
 const int ends_on = env::env_int_atoi_clamped("STRATA_NEMO_ENDS", 0, 0, 7);
 // STRATA_NEMO_READ, for prompt calls: 1 a mixer's conv, recurrence and norm by gdp_read(), 2 its input matrices by
 // mats_read(); 8 the experts by experts_read(); 16 the router, as BF16, and the latents by mats_read(); 32 all other
-// matrices, by read_lin().  STRATA_NEMO_READ_SLICE: its tiles a slice, 0 its own choice.
+// matrices, by read_lin().
 const int read_on = env::env_int_atoi_clamped("STRATA_NEMO_READ", 0, 0, 63);
-const int read_slice = env::env_int_atoi_clamped("STRATA_NEMO_READ_SLICE", 0, 0, 64);
 // STRATA_NEMO_ROUTER_BF16: the routers are loaded as BF16 where that loses nothing, half the bytes.
 const bool router_half = env::env_flag_default("STRATA_NEMO_ROUTER_BF16", false);
 bool router_fits(const Dev& g) { return (g.type == 0 || g.type == kTypeBF16) && g.scale == 1.0f; }   // decode_router_latent()
@@ -1820,23 +1819,7 @@ void Nemochonk::bell_init() {
     d_bell_seq_ = (uint32_t*) dmalloc(2 * sizeof(uint32_t), "nemochonk bell");
     ck(cudaMemset(d_bell_slots_, 0, places * sizeof(void*)), "nemochonk bell");
     ck(cudaMemset(d_bell_seq_, 0, 2 * sizeof(uint32_t)), "nemochonk bell");
-    bell_route_ = env::env_int_atoi_clamped("STRATA_NEMO_ROUTE1", 0, 0, 3);
-    if (bell_route_ & 2) {
-        d_bell_gate_.assign(layers_.size(), nullptr);
-        uint32_t lost = 0;
-        for (const int il : bell_layers_) {
-            const Dev& g = layers_[(size_t) il].gate_inp;
-            if (g.type != 0 || g.scale != 1.0f) continue;
-            auto& out = d_bell_gate_[(size_t) il];
-            out = (uint16_t*) dmalloc((size_t) n_expert_ * (size_t) n_embd_ * 2, "nemochonk router");
-            nemochonk::gate_to_bf16(fp(g), out, n_expert_ * n_embd_, d_bell_seq_, st_);
-        }
-        ck(cudaMemcpyAsync(&lost, d_bell_seq_, sizeof(lost), cudaMemcpyDeviceToHost, cs(st_)), "nemochonk router");
-        ck(cudaStreamSynchronize(cs(st_)), "nemochonk router");
-        ck(cudaMemset(d_bell_seq_, 0, 2 * sizeof(uint32_t)), "nemochonk bell");
-        if (lost) d_bell_gate_.clear(), bell_route_ &= ~2;
-        std::fprintf(stderr, "strata-poly: nemochonk: routers as BF16: %u values lost%s\n", lost, lost ? ", not used" : "");
-    }
+    bell_route_ = env::env_int_atoi_clamped("STRATA_NEMO_ROUTE1", 0, 0, 1) != 0;
     if (env::env_flag_default("STRATA_NEMO_BELL_TIME", false, env::BoolParse::OneFirst)) {
         h_bell_t_ = (unsigned long long*) hmalloc(layers_.size() * kBellMarks * sizeof(*h_bell_t_), "nemochonk bell");
         bell_engine_marks = (unsigned long long*) hmalloc(2 * sizeof(*bell_engine_marks), "nemochonk bell");
@@ -2075,17 +2058,16 @@ void Nemochonk::bell_head(int il) {
     if (router_fits(L.gate_inp) && B.latent_down.type == kTypeQ8_0 &&
         B.latent_down.scale == 1.0f)
     {
-        const uint16_t* const half = d_bell_gate_.empty() ? nullptr : d_bell_gate_[(size_t) il];
-        fused = nemochonk::decode_router_latent(half ? (const void*) half : L.gate_inp.p, B.latent_down.p, shortcut_, xq_short_,
+        fused = nemochonk::decode_router_latent(L.gate_inp.p, B.latent_down.p, shortcut_, xq_short_,
                                                 dec_rl_lat_, n_embd_, n_expert_, latent_, st_,
-                                                half || L.gate_inp.type == kTypeBF16);
+                                                L.gate_inp.type == kTypeBF16);
     }
     if (!fused) {
         lin(L.gate_inp, shortcut_, dec_rl_lat_, 1);
         lin(B.latent_down, shortcut_, dec_rl_lat_ + n_expert_, 1, xq_short_);
     }
     bell_mark(il, 8);
-    if (bell_route_ & 1) {
+    if (bell_route_) {
         nemochonk::bell_route(dec_rl_lat_, B.probs_b_dev.p ? fp(B.probs_b_dev) : nullptr, d_bell_ids_, d_bell_w_, n_expert_,
                               n_used_, kMinWeightSum, w_scale_, w_norm_ ? 1 : 0,
                               d_bell_slots_ + (size_t) il * (size_t) n_expert_, dec_rl_lat_ + n_expert_, latent_, xq_lat_,
@@ -2285,7 +2267,7 @@ void Nemochonk::read_lin(const Dev& w, const float* x, float* y, int n, const vo
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
     const nemochonk::ReadMat m{(int) w.type, w.p, w.n_out, y};
     if ((read_on & 32) && n >= 64 && w.scale == 1.0f &&   // the place of a mixer's conv is free but while one runs
-        nemochonk::mats_read(&m, 1, w.n_in, x, n, gdp_conv_, (size_t) buf_rows_ * (size_t) gdp_channels_ * sizeof(float), read_slice, st_))
+        nemochonk::mats_read(&m, 1, w.n_in, x, n, gdp_conv_, (size_t) buf_rows_ * (size_t) gdp_channels_ * sizeof(float), 0, st_))
         return;
 #endif
     lin(w, x, y, n, xq);
@@ -2435,14 +2417,12 @@ void Nemochonk::layer_head(Layer& L, int il, int n) {
         } else {
             // Queue router AND latent_down + pinned D2H before the mixer behind moe_ev_, so moe_ffn() never stalls
             // the GPU stream waiting for mixer + shared expert to finish before launching CPU experts and PCIe copies.
-            const void* gate = nullptr;
-            if (read_on & 16)
-                gate = Lm.gate_inp.type == kTypeBF16 ? Lm.gate_inp.p : d_bell_gate_.empty() ? nullptr : d_bell_gate_[(size_t) il];
+            const void* const gate = (read_on & 16) && Lm.gate_inp.type == kTypeBF16 && Lm.gate_inp.scale == 1.0f ? Lm.gate_inp.p : nullptr;
             const nemochonk::ReadMat both[2] = {{(int) kTypeBF16, gate, n_expert_, rl_},
                                                 {(int) B.latent_down.type, B.latent_down.p, latent_, latent_in_}};
             if (!gate || B.latent_down.scale != 1.0f ||   // no mixer has run yet: the place of the conv's output is free
                 !nemochonk::mats_read(both, 2, n_embd_, shortcut_, n, gdp_conv_,
-                                      (size_t) buf_rows_ * (size_t) gdp_channels_ * sizeof(float), read_slice, st_)) {
+                                      (size_t) buf_rows_ * (size_t) gdp_channels_ * sizeof(float), 0, st_)) {
                 lin(Lm.gate_inp, shortcut_, rl_, n);
                 lin(B.latent_down, shortcut_, latent_in_, n);
             }
@@ -2594,7 +2574,7 @@ void Nemochonk::gdp_layer(Block& B, int il, int n) {
             m[i] = {(int) proj[i].w->type, proj[i].w->p, (int) proj[i].w->n_out, proj[i].y};
         }
         return nemochonk::mats_read(m, 6, n_embd_, xn_, n, gdp_conv_, (size_t) buf_rows_ * (size_t) gdp_channels_ * sizeof(float),
-                                    read_slice, st_);
+                                    0, st_);
     };
     if (!((read_on & 2) && n > 8 && !snap_bits_ && read_inputs()) &&
         !(n == 1 && !snap_bits_ && (mats_on & 1) && decode_mats(one, 6, xn_, xq_, st_)) &&

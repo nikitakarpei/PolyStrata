@@ -124,8 +124,6 @@ void bell_route(const float* logits, const float* bias, int32_t* ids, float* ws,
                 float w_scale, int norm, const void* const* slots, const float* x, int n, void* xq, int32_t* h_ids,
                 float* h_w, float* hx, DecodeBell* bell, uint32_t* seq, void* stream);
 
-/// n F32 values as BF16, and in *lost (zero before) how many of them it does not hold.
-void gate_to_bf16(const float* w, uint16_t* out, int n, uint32_t* lost, void* stream);
 
 /// *at (pinned) = the card's clock in ns when the launches before this one are done.
 void bell_stamp(unsigned long long* at, void* stream);

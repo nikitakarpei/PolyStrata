@@ -221,8 +221,7 @@ private:
     std::exception_ptr bell_error_;                         ///< what bell_failed_ is about
     std::vector<int> bell_layers_;      ///< the layers with experts, in order
     std::vector<void*> bell_g_;
-    int bell_route_ = 0;                       ///< STRATA_NEMO_ROUTE1: 1 the picks and the ring in one launch, 2 BF16 routers
-    std::vector<uint16_t*> d_bell_gate_;       ///< by layer: its router as BF16, when that loses nothing
+    bool bell_route_ = false;                  ///< STRATA_NEMO_ROUTE1: the picks and the ring in one launch
     // STRATA_NEMO_BELL_TIME=1: where a queued token's time goes, by the card's clock.
     static constexpr int kBellMarks = 20;
     void bell_mark(int il, int point);

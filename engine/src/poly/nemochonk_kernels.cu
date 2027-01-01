@@ -1796,13 +1796,6 @@ __global__ void __launch_bounds__(512) bell_route_kernel(
     }
 }
 
-__global__ void gate_to_bf16_kernel(const uint32_t* __restrict__ w, uint16_t* __restrict__ out, int n, uint32_t* lost) {
-    const int i = (int) (blockIdx.x * blockDim.x + threadIdx.x);
-    if (i >= n) return;
-    out[i] = (uint16_t) (w[i] >> 16);
-    if (w[i] & 0xffffu) atomicAdd(lost, 1u);
-}
-
 __global__ void bell_take_kernel(const float* __restrict__ gpu_out, const int32_t* __restrict__ ids,
                                  const float* __restrict__ w, const void* const* __restrict__ slots, int n_used,
                                  const float* hy, const DecodeBell* bell, const uint32_t* __restrict__ seq,
@@ -3232,11 +3225,6 @@ void bell_route(const float* logits, const float* bias, int32_t* ids, float* ws,
     bell_route_kernel<<<1, 512, 0, (cudaStream_t) stream>>>(logits, bias, ids, ws, n_expert, n_used, min_sum, w_scale,
                                                             norm, slots, x, n, xq, h_ids, h_w, hx, bell, seq);
     check_launch("bell_route");
-}
-
-void gate_to_bf16(const float* w, uint16_t* out, int n, uint32_t* lost, void* stream) {
-    gate_to_bf16_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>((const uint32_t*) w, out, n, lost);
-    check_launch("gate_to_bf16");
 }
 
 void bell_stamp(unsigned long long* at, void* stream) {

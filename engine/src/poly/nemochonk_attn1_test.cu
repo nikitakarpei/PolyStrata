@@ -250,10 +250,7 @@ void route(bool ties) {
     for (size_t i = 0; i < xq.size(); ++i) xq[i] = i % 36 == 0 || i % 36 == 2 ? 0 : i % 36 < 4 ? 0x10 : (uint8_t) rng();
     const float* x = dev(noise(N, 1.f));
     const void *dw = dev(w), *dl = dev(lat), *dx = dev(xq);
-    uint16_t* half = dev(std::vector<uint16_t>((size_t) E * N));
-    uint32_t* lost = dev(std::vector<uint32_t>(1));
-    gate_to_bf16((const float*) dw, half, E * N, lost, nullptr);
-    check("router held in BF16", host(half, wh.size()) == wh && host(lost, 1)[0] == 0, host(lost, 1)[0]);
+    const uint16_t* half = dev(wh);
     float *a = dev(std::vector<float>(E + L)), *b = dev(std::vector<float>(E + L));
     decode_router_latent(dw, dl, x, dx, a, N, E, L, nullptr);
     decode_router_latent(half, dl, x, dx, b, N, E, L, nullptr, true);

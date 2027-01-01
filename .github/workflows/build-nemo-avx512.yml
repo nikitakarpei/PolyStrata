@@ -105,8 +105,7 @@ jobs:
           $ends = 'nvcc -std=c++20 -O2 --gpu-architecture sm_86 -Xcompiler "/std:c++20 /Zc:preprocessor /EHsc /DNOMINMAX" -Iengine/include -Iengine/src/poly -Iengine/src/kernels/cuda -Iengine/src -o endstest.exe engine/src/poly/nemochonk_ends_test.cu engine/src/poly/nemochonk_ends.cu engine/src/poly/nemochonk_kernels.cu'
           $exps = 'nvcc -std=c++20 -O2 --gpu-architecture sm_86 -Xcompiler "/std:c++20 /Zc:preprocessor /EHsc /DNOMINMAX" -Iengine/include -Iengine/third_party/ggml -Iengine/src/poly -Iengine/src/kernels/cuda -Iengine/src -o expstest.exe engine/src/poly/nemochonk_experts_read_test.cu engine/src/poly/nemochonk_experts_read.cu engine/src/poly/nemochonk_kernels.cu engine/src/kernels/cuda/i8_mma.cu'
           $read = 'nvcc -std=c++20 -O2 --gpu-architecture sm_86 -Xcompiler "/std:c++20 /Zc:preprocessor /EHsc /DNOMINMAX" -Iengine/include -Iengine/src/poly -Iengine/src/kernels/cuda -Iengine/src -o readtest.exe engine/src/poly/nemochonk_gdp_read_test.cu engine/src/poly/nemochonk_gdp_read.cu engine/src/poly/nemochonk_kernels.cu'
-          $lock = 'nvcc -std=c++20 -O2 --gpu-architecture sm_86 -Xcompiler "/std:c++20 /Zc:preprocessor /EHsc /DNOMINMAX" -o locktest.exe engine/src/poly/nemochonk_lock_test.cu'
-          Set-Content build.bat "@echo off`r`ncall `"$vs\VC\Auxiliary\Build\vcvars64.bat`"`r`n$mats`r`nif errorlevel 1 exit /b 1`r`n$ends`r`nif errorlevel 1 exit /b 1`r`n$read`r`nif errorlevel 1 exit /b 1`r`n$exps`r`nif errorlevel 1 exit /b 1`r`n$lock`r`nif errorlevel 1 exit /b 1`r`n$nvcc"
+          Set-Content build.bat "@echo off`r`ncall `"$vs\VC\Auxiliary\Build\vcvars64.bat`"`r`n$mats`r`nif errorlevel 1 exit /b 1`r`n$ends`r`nif errorlevel 1 exit /b 1`r`n$read`r`nif errorlevel 1 exit /b 1`r`n$exps`r`nif errorlevel 1 exit /b 1`r`n$nvcc"
           cmd /c build.bat
           if ($LASTEXITCODE -ne 0) { throw "nvcc failed ($LASTEXITCODE)" }
       - uses: actions/upload-artifact@v4
@@ -118,6 +117,5 @@ jobs:
             endstest.exe
             readtest.exe
             expstest.exe
-            locktest.exe
           if-no-files-found: error
           retention-days: 7
